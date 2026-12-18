@@ -5,7 +5,7 @@ pub mod preview;
 pub use preview::{ClipPlayer, PreviewControl, PreviewFeeder};
 
 use std::{
-    cell::{RefCell, UnsafeCell},
+    cell::{Cell, RefCell, UnsafeCell},
     collections::BTreeMap,
     ffi::CString,
     rc::Rc,
@@ -74,6 +74,56 @@ pub enum Status {
     Error(String),
 }
 
+/// A capture stream that can be assigned to a virtual source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppStream {
+    /// PipeWire global node id; this is the metadata subject.
+    pub id: u32,
+    /// PipeWire `node.name`.
+    pub node_name: String,
+    /// Application label, if the client published one.
+    pub application_name: Option<String>,
+    /// Per-stream label, if the client published one.
+    pub media_name: Option<String>,
+    /// Owning process id, if the client published one and it was numeric.
+    pub process_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MetadataOperation {
+    SetTarget { stream_id: u32, target: String },
+    ClearTarget { stream_id: u32 },
+}
+
+/// Tracks only streams this engine changed, so restoration never alters another application's
+/// existing routing choice.
+#[derive(Default)]
+struct MovedStreams {
+    targets: BTreeMap<u32, String>,
+}
+
+type DefaultMetadata = Rc<RefCell<Option<(u32, Rc<pw::metadata::Metadata>)>>>;
+
+impl MovedStreams {
+    fn route(&mut self, stream_id: u32, target: Option<String>) -> Option<MetadataOperation> {
+        match target {
+            Some(target) => {
+                self.targets.insert(stream_id, target.clone());
+                Some(MetadataOperation::SetTarget { stream_id, target })
+            }
+            None => self.targets.remove(&stream_id).map(|_| MetadataOperation::ClearTarget { stream_id }),
+        }
+    }
+
+    fn remove(&mut self, stream_id: u32) { self.targets.remove(&stream_id); }
+
+    fn restore_all(&mut self) -> Vec<MetadataOperation> {
+        std::mem::take(&mut self.targets).into_keys()
+            .map(|stream_id| MetadataOperation::ClearTarget { stream_id })
+            .collect()
+    }
+}
+
 pub struct Config {
     /// Name of the virtual source node (`node.name`).
     pub node_name: String,
@@ -87,6 +137,7 @@ pub struct Config {
 
 enum Command {
     SelectInput(Option<String>),
+    RouteApp(u32, Option<String>),
     SetMonitor(bool),
     EnsureMonitor,
     Quit,
@@ -97,6 +148,7 @@ pub struct Engine {
     commands: pw::channel::Sender<Command>,
     status: Arc<Mutex<Status>>,
     sources: Arc<Mutex<BTreeMap<u32, SourceInfo>>>,
+    apps: Arc<Mutex<BTreeMap<u32, AppStream>>>,
     preview: PreviewControl,
     preview_feeder: Option<PreviewFeeder>,
     live_monitor: Arc<AtomicBool>,
@@ -120,8 +172,10 @@ impl Engine {
         let live_monitor = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(Status::Starting));
         let sources = Arc::new(Mutex::new(BTreeMap::new()));
+        let apps = Arc::new(Mutex::new(BTreeMap::new()));
         let thread_status = Arc::clone(&status);
         let thread_sources = Arc::clone(&sources);
+        let thread_apps = Arc::clone(&apps);
         let thread_preview = preview.clone();
         let thread_live_monitor = Arc::clone(&live_monitor);
         let thread = std::thread::spawn(move || {
@@ -136,10 +190,11 @@ impl Engine {
                 receiver,
                 thread_status,
                 thread_sources,
+                thread_apps,
                 Box::new(on_update),
             );
         });
-        Self { commands, status, sources, preview, preview_feeder: Some(preview_feeder), live_monitor, thread: Some(thread) }
+        Self { commands, status, sources, apps, preview, preview_feeder: Some(preview_feeder), live_monitor, thread: Some(thread) }
     }
 
     pub fn status(&self) -> Status {
@@ -149,6 +204,16 @@ impl Engine {
     /// Audio sources currently available, excluding Omashu Voice itself.
     pub fn sources(&self) -> Vec<SourceInfo> {
         self.sources.lock().expect("engine source mutex poisoned").values().cloned().collect()
+    }
+
+    /// Capture streams currently available for per-app routing, excluding this process.
+    pub fn apps(&self) -> Vec<AppStream> {
+        self.apps.lock().expect("engine apps mutex poisoned").values().cloned().collect()
+    }
+
+    /// Routes a capture stream to a source `node.name`; `None` restores its default routing.
+    pub fn route_app(&self, stream_id: u32, target: Option<String>) {
+        let _ = self.commands.send(Command::RouteApp(stream_id, target));
     }
 
     /// Switches the captured source; `None` follows the default source.
@@ -217,6 +282,7 @@ fn run_engine(
     receiver: pw::channel::Receiver<Command>,
     status: Arc<Mutex<Status>>,
     sources: Arc<Mutex<BTreeMap<u32, SourceInfo>>>,
+    apps: Arc<Mutex<BTreeMap<u32, AppStream>>>,
     on_update: Box<dyn Fn() + Send>,
 ) {
     pw::init();
@@ -240,25 +306,54 @@ fn run_engine(
         )?)));
         let monitor: Rc<RefCell<Option<OutputStream>>> = Rc::new(RefCell::new(None));
 
+        let metadata: DefaultMetadata = Rc::new(RefCell::new(None));
+        let moved_streams = Rc::new(RefCell::new(MovedStreams::default()));
         let registry_sources = Arc::clone(&sources);
+        let registry_apps = Arc::clone(&apps);
         let own_name = config.node_name.clone();
+        let own_process_id = std::process::id();
         let registry_update = Rc::clone(&update);
         let remove_sources = Arc::clone(&sources);
+        let remove_apps = Arc::clone(&apps);
         let remove_update = Rc::clone(&update);
+        let metadata_for_remove = Rc::clone(&metadata);
+        let moved_for_remove = Rc::clone(&moved_streams);
         let registry = core.get_registry_rc()?;
+        let registry_for_metadata = registry.clone();
+        let metadata_for_registry = Rc::clone(&metadata);
         let _registry_listener = registry.add_listener_local()
             .global(move |object| {
                 let Some(props) = object.props else { return; };
-                let Some(source) = source_from_properties(
+                if object.type_ == pw::types::ObjectType::Metadata && props.get("metadata.name") == Some("default") {
+                    match registry_for_metadata.bind::<pw::metadata::Metadata, _>(object) {
+                        Ok(bound) => *metadata_for_registry.borrow_mut() = Some((object.id, Rc::new(bound))),
+                        Err(error) => eprintln!("failed to bind PipeWire default metadata: {error}"),
+                    }
+                    return;
+                }
+                if let Some(source) = source_from_properties(
                     props.get("media.class"), props.get("node.name"), props.get("node.description"), &own_name,
-                ) else { return; };
-                registry_sources.lock().expect("engine source mutex poisoned").insert(object.id, source);
-                registry_update();
+                ) {
+                    registry_sources.lock().expect("engine source mutex poisoned").insert(object.id, source);
+                    registry_update();
+                    return;
+                }
+                if let Some(app) = app_from_properties(
+                    object.id, props.get("media.class"), props.get("node.name"), props.get("application.name"),
+                    props.get("media.name"), props.get("application.process.id"), (own_process_id, &own_name),
+                ) {
+                    registry_apps.lock().expect("engine apps mutex poisoned").insert(object.id, app);
+                    registry_update();
+                }
             })
             .global_remove(move |id| {
-                if remove_sources.lock().expect("engine source mutex poisoned").remove(&id).is_some() {
-                    remove_update();
+                let source_removed = remove_sources.lock().expect("engine source mutex poisoned").remove(&id).is_some();
+                let app_removed = remove_apps.lock().expect("engine apps mutex poisoned").remove(&id).is_some();
+                moved_for_remove.borrow_mut().remove(id);
+                if metadata_for_remove.borrow().as_ref().is_some_and(|(metadata_id, _)| *metadata_id == id) {
+                    *metadata_for_remove.borrow_mut() = None;
                 }
+                if source_removed || app_removed { remove_update(); }
             })
             .register();
 
@@ -268,12 +363,37 @@ fn run_engine(
 
         let command_loop = mainloop.clone();
         let command_core = core.clone();
+        let command_metadata = Rc::clone(&metadata);
+        let command_moved_streams = Rc::clone(&moved_streams);
+        let quit_after_sync = Rc::new(Cell::new(None));
+        let done_loop = mainloop.clone();
+        let done_pending = Rc::clone(&quit_after_sync);
+        let _done_listener = core.add_listener_local().done(move |id, sequence| {
+            if id == pw::core::PW_ID_CORE && done_pending.get() == Some(sequence) { done_loop.quit(); }
+        }).register();
         let command_group = group.clone();
         let command_monitor = Arc::clone(&monitor_ring);
         let command_monitor_state = Rc::clone(&monitor);
         let command_capture = Rc::clone(&capture);
+        let command_quit_after_sync = Rc::clone(&quit_after_sync);
         let _commands = receiver.attach(mainloop.loop_(), move |command| match command {
-            Command::Quit => command_loop.quit(),
+            Command::Quit => {
+                let operations = command_moved_streams.borrow_mut().restore_all();
+                let Some(metadata) = command_metadata.borrow().as_ref().map(|(_, metadata)| Rc::clone(metadata)) else {
+                    command_loop.quit();
+                    return;
+                };
+                for operation in operations.iter().cloned() { apply_metadata_operation(&metadata, operation); }
+                if operations.is_empty() { command_loop.quit(); }
+                else if let Ok(sequence) = command_core.sync(0) { command_quit_after_sync.set(Some(sequence)); }
+                else { command_loop.quit(); }
+            }
+            Command::RouteApp(stream_id, target) => {
+                let Some(metadata) = command_metadata.borrow().as_ref().map(|(_, metadata)| Rc::clone(metadata)) else { return; };
+                if let Some(operation) = command_moved_streams.borrow_mut().route(stream_id, target) {
+                    apply_metadata_operation(&metadata, operation);
+                }
+            },
             Command::SetMonitor(enabled) => {
                 let mut monitor = command_monitor_state.borrow_mut();
                 if enabled && monitor.is_none() {
@@ -510,6 +630,38 @@ fn source_from_properties(class: Option<&str>, name: Option<&str>, description: 
     (name != own_name).then(|| SourceInfo { name: name.to_owned(), description: description.unwrap_or(name).to_owned() })
 }
 
+fn app_from_properties(
+    id: u32,
+    class: Option<&str>,
+    node_name: Option<&str>,
+    application_name: Option<&str>,
+    media_name: Option<&str>,
+    process_id: Option<&str>,
+    own: (u32, &str),
+) -> Option<AppStream> {
+    let (own_process_id, own_node_name) = own;
+    if class != Some("Stream/Input/Audio") { return None; }
+    let node_name = node_name?;
+    let process_id = process_id.and_then(|id| id.parse().ok());
+    if process_id == Some(own_process_id) || node_name == own_node_name { return None; }
+    Some(AppStream {
+        id,
+        node_name: node_name.to_owned(),
+        application_name: application_name.map(str::to_owned),
+        media_name: media_name.map(str::to_owned),
+        process_id,
+    })
+}
+
+fn apply_metadata_operation(metadata: &pw::metadata::Metadata, operation: MetadataOperation) {
+    match operation {
+        // Match `pw-metadata -n default <id> target.object <name>`: WirePlumber 0.5
+        // honors its untyped string value when selecting the stream target node.
+        MetadataOperation::SetTarget { stream_id, target } => metadata.set_property(stream_id, "target.object", None, Some(&target)),
+        MetadataOperation::ClearTarget { stream_id } => metadata.set_property(stream_id, "target.object", None, None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +689,31 @@ mod tests {
         assert_eq!(source_from_properties(Some("Audio/Source/Virtual"), Some("omashu-voice"), Some("Omashu Voice"), "omashu-voice"), None);
         assert_eq!(source_from_properties(Some("Audio/Source"), Some("Yeti Nano"), None, "omashu-voice"), Some(SourceInfo { name: "Yeti Nano".into(), description: "Yeti Nano".into() }));
         assert_eq!(source_from_properties(Some("Audio/Sink"), Some("sink"), None, "omashu-voice"), None);
+    }
+
+    #[test]
+    fn app_filter_includes_capture_streams_and_excludes_our_nodes() {
+        assert_eq!(
+            app_from_properties(42, Some("Stream/Input/Audio"), Some("browser-input"), Some("Firefox"), Some("Meet"), Some("1234"), (99, "omashu-voice")),
+            Some(AppStream { id: 42, node_name: "browser-input".into(), application_name: Some("Firefox".into()), media_name: Some("Meet".into()), process_id: Some(1234) }),
+        );
+        assert_eq!(app_from_properties(1, Some("Audio/Source"), Some("mic"), None, None, None, (99, "omashu-voice")), None);
+        assert_eq!(app_from_properties(2, Some("Stream/Input/Audio"), Some("ours"), None, None, Some("99"), (99, "omashu-voice")), None);
+        assert_eq!(app_from_properties(3, Some("Stream/Input/Audio"), Some("omashu-voice"), None, None, Some("100"), (99, "omashu-voice")), None);
+    }
+
+    #[test]
+    fn moved_streams_emit_only_our_route_and_restore_operations() {
+        let mut moved = MovedStreams::default();
+        assert_eq!(moved.route(7, Some("voice-a".into())), Some(MetadataOperation::SetTarget { stream_id: 7, target: "voice-a".into() }));
+        assert_eq!(moved.route(7, Some("voice-b".into())), Some(MetadataOperation::SetTarget { stream_id: 7, target: "voice-b".into() }));
+        assert_eq!(moved.route(7, None), Some(MetadataOperation::ClearTarget { stream_id: 7 }));
+        assert_eq!(moved.route(7, None), None);
+        let _ = moved.route(8, Some("voice-a".into()));
+        let _ = moved.route(9, Some("voice-b".into()));
+        moved.remove(8);
+        assert_eq!(moved.restore_all(), vec![MetadataOperation::ClearTarget { stream_id: 9 }]);
+        assert!(moved.restore_all().is_empty());
     }
 
     #[test]
