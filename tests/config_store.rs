@@ -118,6 +118,22 @@ fn corrupt_app_sections_are_ignored_and_forgetting_removes_only_that_app() {
 }
 
 #[test]
+fn accepted_builtin_app_choice_is_actually_routable() {
+    use omashu_voice::{apps::{self, Action, Voice}, audio::AppStream};
+    let dir = temp_dir("app-builtin-case");
+    let store = Store::new(dir.join("settings.conf"));
+    fs::write(store.path(), "[app Browser]\nvoice=clean\n").unwrap();
+    let before = fs::read(store.path()).unwrap();
+    let (state, _) = store.load();
+    assert_eq!(fs::read(store.path()).unwrap(), before);
+    assert!(state.app_voices.contains_key("Browser"));
+    let streams = [AppStream { id: 7, node_name: "browser-input".into(), application_name: Some("Browser".into()), media_name: None, process_id: None }];
+    let voices = Preset::ALL.map(|preset| Voice { name: preset.label().into(), settings: preset.settings() });
+    let actions = apps::reconcile(&streams, &state.app_voices, &voices, &BTreeMap::new());
+    assert!(actions.iter().any(|action| matches!(action, Action::Route { stream_id: 7, voice } if voice == "Clean")));
+}
+
+#[test]
 fn explicit_cli_values_override_restored_startup_values() {
     let restored = SavedState { settings: detailed_settings(), selected_voice: Some("My Vader".into()), input: Some("saved-input".into()), monitor: true, app_voices: BTreeMap::new() };
     let effective = apply_startup_overrides(restored.clone(), Some(Preset::Chipmunk), Some("cli-input".into()));

@@ -213,3 +213,44 @@ fn per_app_voices_publish_route_and_are_removed() {
     drop(probe);
     let _ = fs::remove_file(recording);
 }
+
+#[test]
+#[ignore = "requires the running user PipeWire server and a capture device"]
+fn preserves_explicit_source_and_latest_queued_route() {
+    let start = |node_name: String| Engine::start(
+        Config { description: node_name.clone(), node_name, input: None, sample_rate: 48_000 },
+        Arc::new(Params::new(Settings::default())), Arc::new(Meters::default()),
+        Box::new(|| Box::new(Passthrough)), Box::new(Passthrough), || {},
+    );
+    let suffix = std::process::id();
+    let prior_name = format!("verifier-prior-mic-{suffix}");
+    let prior = start(prior_name.clone());
+    let engine = start(format!("omashu-voice-verifier-{suffix}"));
+    wait_until(Duration::from_secs(3), || prior.status() == Status::Running && engine.status() == Status::Running);
+    let a = engine.ensure_voice("Verifier A", "Verifier A", Settings::default());
+    let b = engine.ensure_voice("Verifier B", "Verifier B", Settings::default());
+    wait_until(Duration::from_secs(3), || dump_contains(&a) && dump_contains(&b));
+    let probe_name = format!("verifier-routing-probe-{suffix}");
+    let recording = std::env::temp_dir().join(format!("{probe_name}.wav"));
+    let probe = Probe(Command::new("pw-record").args(["--properties", &format!("node.name={probe_name}")]).arg(&recording).spawn().unwrap());
+    wait_until(Duration::from_secs(3), || engine.apps().iter().any(|app| app.node_name == probe_name));
+    let id = engine.apps().into_iter().find(|app| app.node_name == probe_name).unwrap().id;
+    assert!(Command::new("pw-metadata").args(["-n", "default", &id.to_string(), "target.object", &prior_name]).status().unwrap().success());
+    wait_until(Duration::from_secs(3), || nodes_are_linked(&probe_name, &prior_name));
+    engine.route_app(id, Some(a.clone()));
+    wait_until(Duration::from_secs(3), || nodes_are_linked(&probe_name, &a));
+    engine.route_app(id, None);
+    wait_until(Duration::from_secs(3), || nodes_are_linked(&probe_name, &prior_name));
+    for _ in 0..10 { engine.route_app(id, Some(a.clone())); engine.route_app(id, Some(b.clone())); }
+    wait_until(Duration::from_secs(3), || nodes_are_linked(&probe_name, &b));
+    thread::sleep(Duration::from_millis(200));
+    assert!(nodes_are_linked(&probe_name, &b));
+    engine.remove_voice("Verifier B");
+    wait_until(Duration::from_secs(3), || nodes_are_linked(&probe_name, &prior_name));
+    engine.route_app(id, Some(a.clone()));
+    wait_until(Duration::from_secs(3), || nodes_are_linked(&probe_name, &a));
+    drop(engine);
+    wait_until(Duration::from_secs(3), || nodes_are_linked(&probe_name, &prior_name));
+    drop(probe); drop(prior);
+    fs::remove_file(recording).unwrap();
+}

@@ -165,9 +165,10 @@ fn parse(text: &str) -> (SavedState, Vec<CustomVoice>) {
         state.selected_voice = None;
     }
     for (app, voice) in app_choices {
-        if builtin_label(&voice).is_some() || voices.iter().any(|custom| custom.name == voice) {
-            state.app_voices.insert(app, voice);
-        }
+        let canonical = builtin_label(&voice).map(str::to_owned).or_else(|| {
+            voices.iter().find(|custom| custom.name.eq_ignore_ascii_case(&voice)).map(|custom| custom.name.clone())
+        });
+        if let Some(voice) = canonical { state.app_voices.insert(app, voice); }
     }
     (state, voices)
 }

@@ -97,39 +97,54 @@ enum MetadataOperation {
 
 /// Tracks only streams this engine changed, so restoration never alters another application's
 /// existing routing choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MovedStream {
+    target: String,
+    original_target: Option<String>,
+}
+
 #[derive(Default)]
 struct MovedStreams {
-    targets: BTreeMap<u32, String>,
+    targets: BTreeMap<u32, MovedStream>,
 }
 
 type DefaultMetadata = Rc<RefCell<Option<(u32, Rc<pw::metadata::Metadata>)>>>;
 
 impl MovedStreams {
-    fn route(&mut self, stream_id: u32, target: Option<String>) -> Option<MetadataOperation> {
+    fn route(&mut self, stream_id: u32, target: Option<String>, original_target: Option<String>) -> Option<MetadataOperation> {
         match target {
             Some(target) => {
-                self.targets.insert(stream_id, target.clone());
+                self.targets.entry(stream_id).or_insert_with(|| MovedStream {
+                    target: target.clone(), original_target,
+                }).target = target.clone();
                 Some(MetadataOperation::SetTarget { stream_id, target })
             }
-            None => self.targets.remove(&stream_id).map(|_| MetadataOperation::ClearTarget { stream_id }),
+            None => self.targets.remove(&stream_id).map(|moved| restore_operation(stream_id, moved.original_target)),
         }
     }
 
     fn remove(&mut self, stream_id: u32) { self.targets.remove(&stream_id); }
 
     fn restore_target(&mut self, target: &str) -> Vec<MetadataOperation> {
-        let streams = self.targets.iter().filter_map(|(&stream_id, routed_target)| {
-            (routed_target == target).then_some(stream_id)
+        let streams = self.targets.iter().filter_map(|(&stream_id, moved)| {
+            (moved.target == target).then_some(stream_id)
         }).collect::<Vec<_>>();
-        streams.into_iter().filter_map(|stream_id| self.targets.remove(&stream_id).map(|_| {
-            MetadataOperation::ClearTarget { stream_id }
+        streams.into_iter().filter_map(|stream_id| self.targets.remove(&stream_id).map(|moved| {
+            restore_operation(stream_id, moved.original_target)
         })).collect()
     }
 
     fn restore_all(&mut self) -> Vec<MetadataOperation> {
-        std::mem::take(&mut self.targets).into_keys()
-            .map(|stream_id| MetadataOperation::ClearTarget { stream_id })
+        std::mem::take(&mut self.targets).into_iter()
+            .map(|(stream_id, moved)| restore_operation(stream_id, moved.original_target))
             .collect()
+    }
+}
+
+fn restore_operation(stream_id: u32, original_target: Option<String>) -> MetadataOperation {
+    match original_target {
+        Some(target) => MetadataOperation::SetTarget { stream_id, target },
+        None => MetadataOperation::ClearTarget { stream_id },
     }
 }
 
@@ -193,8 +208,14 @@ fn is_omashu_source_name(name: &str) -> bool {
     name == "omashu-voice" || name.starts_with("omashu-voice-")
 }
 
-fn is_omashu_target_metadata(key: Option<&str>, value: Option<&str>) -> bool {
-    key == Some("target.object") && value.is_some_and(|value| is_omashu_source_name(value.trim_matches('"')))
+fn metadata_target_value(value: Option<&str>) -> Option<String> {
+    value.map(|value| value.trim_matches('"').to_owned())
+}
+
+/// Crash cleanup runs once for metadata observed while binding. Later events can be delayed
+/// echoes of routes queued by this engine, so they must never clear a live route.
+fn should_clear_startup_target(is_tracked: bool, target: Option<&str>) -> bool {
+    !is_tracked && target.is_some_and(is_omashu_source_name)
 }
 
 pub struct Config {
@@ -423,6 +444,10 @@ fn run_engine(
 
         let metadata: DefaultMetadata = Rc::new(RefCell::new(None));
         let moved_streams = Rc::new(RefCell::new(MovedStreams::default()));
+        // This cache supplies the target that existed before this engine first moves a stream.
+        // It also records every metadata event, but only the initial snapshot is crash-cleaned.
+        let target_metadata = Rc::new(RefCell::new(BTreeMap::<u32, Option<String>>::new()));
+        let startup_cleanup_pending = Rc::new(Cell::new(None));
         let registry_sources = Arc::clone(&sources);
         let registry_apps = Arc::clone(&apps);
         let own_name = config.node_name.clone();
@@ -436,7 +461,29 @@ fn run_engine(
         let registry = core.get_registry_rc()?;
         let registry_for_metadata = registry.clone();
         let metadata_for_registry = Rc::clone(&metadata);
-        let metadata_moved = Rc::clone(&moved_streams);
+        let startup_metadata = Rc::clone(&metadata);
+        let metadata_targets = Rc::clone(&target_metadata);
+        let startup_targets = Rc::clone(&target_metadata);
+        let startup_pending = Rc::clone(&startup_cleanup_pending);
+        let startup_pending_for_done = Rc::clone(&startup_cleanup_pending);
+        let startup_moved = Rc::clone(&moved_streams);
+        let quit_after_sync = Rc::new(Cell::new(None));
+        let done_loop = mainloop.clone();
+        let done_pending = Rc::clone(&quit_after_sync);
+        let _done_listener = core.add_listener_local().done(move |id, sequence| {
+            if id != pw::core::PW_ID_CORE { return; }
+            if startup_pending_for_done.get() == Some(sequence) {
+                startup_pending_for_done.set(None);
+                for (subject, target) in startup_targets.borrow().iter() {
+                    if should_clear_startup_target(startup_moved.borrow().targets.contains_key(subject), target.as_deref())
+                        && let Some((_, metadata)) = startup_metadata.borrow().as_ref() {
+                        metadata.set_property(*subject, "target.object", None, None);
+                    }
+                }
+            }
+            if done_pending.get() == Some(sequence) { done_loop.quit(); }
+        }).register();
+        let metadata_core = core.clone();
         let metadata_listeners: Rc<RefCell<Vec<pw::metadata::MetadataListener>>> = Rc::new(RefCell::new(Vec::new()));
         let metadata_listeners_for_registry = Rc::clone(&metadata_listeners);
         let _registry_listener = registry.add_listener_local()
@@ -446,20 +493,18 @@ fn run_engine(
                     match registry_for_metadata.bind::<pw::metadata::Metadata, _>(object) {
                         Ok(bound) => {
                             let bound = Rc::new(bound);
-                            let cleanup_metadata = Rc::clone(&bound);
-                            let cleanup_moved = Rc::clone(&metadata_moved);
+                            let targets = Rc::clone(&metadata_targets);
                             let listener = bound.add_listener_local().property(move |subject, key, _type_, value| {
-                                // Existing crash leftovers have no entry in MovedStreams. A route
-                                // we just issued does, so metadata echoes cannot undo live routing.
-                                let live_omashu_route = cleanup_moved.borrow().targets.get(&subject)
-                                    .is_some_and(|target| value.is_some_and(|value| target == value.trim_matches('"')));
-                                if is_omashu_target_metadata(key, value) && !live_omashu_route {
-                                    cleanup_metadata.set_property(subject, "target.object", None, None);
+                                if key == Some("target.object") {
+                                    targets.borrow_mut().insert(subject, metadata_target_value(value));
                                 }
                                 0
                             }).register();
                             metadata_listeners_for_registry.borrow_mut().push(listener);
                             *metadata_for_registry.borrow_mut() = Some((object.id, bound));
+                            // The sync marks the end of the initial metadata snapshot. Cleanup is
+                            // deliberately one-shot: later events may be old write echoes.
+                            if let Ok(sequence) = metadata_core.sync(0) { startup_pending.set(Some(sequence)); }
                         },
                         Err(error) => eprintln!("failed to bind PipeWire default metadata: {error}"),
                     }
@@ -499,12 +544,7 @@ fn run_engine(
         let command_core = core.clone();
         let command_metadata = Rc::clone(&metadata);
         let command_moved_streams = Rc::clone(&moved_streams);
-        let quit_after_sync = Rc::new(Cell::new(None));
-        let done_loop = mainloop.clone();
-        let done_pending = Rc::clone(&quit_after_sync);
-        let _done_listener = core.add_listener_local().done(move |id, sequence| {
-            if id == pw::core::PW_ID_CORE && done_pending.get() == Some(sequence) { done_loop.quit(); }
-        }).register();
+        let command_targets = Rc::clone(&target_metadata);
         let command_group = group.clone();
         let command_monitor = Arc::clone(&monitor_ring);
         let command_monitor_state = Rc::clone(&monitor);
@@ -528,7 +568,8 @@ fn run_engine(
             }
             Command::RouteApp(stream_id, target) => {
                 let Some(metadata) = command_metadata.borrow().as_ref().map(|(_, metadata)| Rc::clone(metadata)) else { return; };
-                if let Some(operation) = command_moved_streams.borrow_mut().route(stream_id, target) {
+                let original_target = command_targets.borrow().get(&stream_id).cloned().flatten();
+                if let Some(operation) = command_moved_streams.borrow_mut().route(stream_id, target, original_target) {
                     apply_metadata_operation(&metadata, operation);
                 }
             },
@@ -864,17 +905,40 @@ mod tests {
     }
 
     #[test]
-    fn moved_streams_emit_only_our_route_and_restore_operations() {
+    fn moved_streams_remember_and_restore_the_original_target() {
         let mut moved = MovedStreams::default();
-        assert_eq!(moved.route(7, Some("voice-a".into())), Some(MetadataOperation::SetTarget { stream_id: 7, target: "voice-a".into() }));
-        assert_eq!(moved.route(7, Some("voice-b".into())), Some(MetadataOperation::SetTarget { stream_id: 7, target: "voice-b".into() }));
-        assert_eq!(moved.route(7, None), Some(MetadataOperation::ClearTarget { stream_id: 7 }));
-        assert_eq!(moved.route(7, None), None);
-        let _ = moved.route(8, Some("voice-a".into()));
-        let _ = moved.route(9, Some("voice-b".into()));
+        assert_eq!(moved.route(7, Some("voice-a".into()), Some("prior-mic".into())), Some(MetadataOperation::SetTarget { stream_id: 7, target: "voice-a".into() }));
+        assert_eq!(moved.route(7, Some("voice-b".into()), Some("voice-a".into())), Some(MetadataOperation::SetTarget { stream_id: 7, target: "voice-b".into() }));
+        assert_eq!(moved.route(7, None, Some("voice-b".into())), Some(MetadataOperation::SetTarget { stream_id: 7, target: "prior-mic".into() }));
+        assert_eq!(moved.route(7, None, None), None);
+        let _ = moved.route(8, Some("voice-a".into()), None);
+        let _ = moved.route(9, Some("voice-b".into()), Some("other-mic".into()));
         moved.remove(8);
-        assert_eq!(moved.restore_all(), vec![MetadataOperation::ClearTarget { stream_id: 9 }]);
+        assert_eq!(moved.restore_all(), vec![MetadataOperation::SetTarget { stream_id: 9, target: "other-mic".into() }]);
         assert!(moved.restore_all().is_empty());
+    }
+
+    #[test]
+    fn removing_a_voice_restores_the_original_target() {
+        let mut moved = MovedStreams::default();
+        let _ = moved.route(7, Some("voice-a".into()), Some("prior-mic".into()));
+        let _ = moved.route(8, Some("voice-a".into()), None);
+        assert_eq!(moved.restore_target("voice-a"), vec![
+            MetadataOperation::SetTarget { stream_id: 7, target: "prior-mic".into() },
+            MetadataOperation::ClearTarget { stream_id: 8 },
+        ]);
+    }
+
+    #[test]
+    fn delayed_own_route_echo_never_clears_a_tracked_stream() {
+        assert!(!should_clear_startup_target(true, Some("omashu-voice-a")));
+    }
+
+    #[test]
+    fn startup_cleanup_only_clears_untracked_omashu_targets() {
+        assert!(should_clear_startup_target(false, Some("omashu-voice-stale")));
+        assert!(!should_clear_startup_target(false, Some("foreign-mic")));
+        assert!(!should_clear_startup_target(true, Some("omashu-voice-stale")));
     }
 
     #[test]
@@ -908,8 +972,8 @@ mod tests {
         let mut voices = VoiceBook::default();
         let source = voices.ensure("Vader");
         let mut moved = MovedStreams::default();
-        moved.route(7, Some(source.clone()));
-        moved.route(8, Some("external-source".into()));
+        moved.route(7, Some(source.clone()), None);
+        moved.route(8, Some("external-source".into()), None);
         assert_eq!(moved.restore_target(&source), vec![MetadataOperation::ClearTarget { stream_id: 7 }]);
         assert_eq!(voices.remove("Vader"), Some(source));
         assert!(voices.sources().is_empty());
