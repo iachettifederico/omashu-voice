@@ -19,7 +19,7 @@ app's capture stream to its voice, restoring the original routing when it stops.
 ## Tasks
 
 - T1 [S2.1, S2.4, S2.6] Engine: track capture streams from the registry; move/restore a stream via default metadata; restore on drop. Hardware test with `pw-record` as the app. Route: worker. Commit: 05fb074
-- T2 [S2.3, S3] Engine: multiple voice chains and virtual sources created on demand. Route: worker. Commit: -
+- T2 [S2.3, S3] Engine: multiple voice chains and virtual sources created on demand. Route: worker. Commit: bb9a350
 - T3 [S2.2, S2.5] GUI "Apps" panel and per-app persistence in settings.conf. Route: worker. Commit: -
 - T4 [S1-S3] Verify: independent review (risk item 4, and routing of other apps), live check with a browser or pw-record. Route: verify. Commit: -
 
@@ -29,3 +29,4 @@ app's capture stream to its voice, restoring the original routing when it stops.
 - L2 (answer): PipeWire knows apps (streams), not windows; medium difficulty; design as in S2.
 - L3 (user): "yep, let's do 3, then 1, I'll leave 2 for later" (1 = a voice per app, after publishing).
 - L4 (evidence, T1): Engine::apps() and route_app(id, target); WirePlumber 0.5 honors untyped `target.object` in the default metadata (same as `pw-metadata -n default <id> target.object <name>`); ignored hardware test routes a pw-record probe to a test virtual source, restores it, and restores on Engine drop (2 hardware tests pass). No RED was captured before implementing (worker gap). Risk: a crash leaves target.object entries that could hit a reused node id; T2 adds startup cleanup of entries that point at our own sources. (05fb074)
+- L5 (evidence, T2): RED (missing VoiceBook/is_omashu_source_name/restore_target) then GREEN; 4/4 hardware tests incl. two voice sources, probe routed to voice A with audio flowing, remove restores the probe, stale target.object cleanup at startup; DSP cost about 0.092 CPU s per audio s per Vader chain. (bb9a350)
