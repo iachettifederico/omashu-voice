@@ -18,6 +18,7 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 - S3: "I will want to be able to install this app like we did with omashu-camera": flake package with `.desktop` entry, `nixosModules.default` with `programs.omashu-voice.enable`, overlay, README install recipe an agent can follow, CI workflow.
 - S4 (non-goals for v1, planned next): old man, old lady, voice to instrument, autotune ("maybe we could play to turn a voice into an instrument and add some autotune"). The engine must expose per-block pitch ratio so autotune can drive it later.
 - S5: Hear the output: "I'd like to be able how the output sounds like. I'm not sure about the UX for that". Chosen UX ("Sound check (recommended)"): "Hold a Record button and say a phrase (up to ~10 s). On release it plays back through the current voice. Clicking another preset replays the same clip with that voice, so you can compare voices on identical audio. Plus a Replay button. Live Monitor stays as is."
+  - S5.1: "I should be able to record as much as I want. RN the recording is too small". Design: no 10 s limit; the recording grows off the real-time thread, with a 30-minute memory safety cap.
 
 ## Tasks
 
@@ -28,6 +29,7 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 - T5 [S3] Flake package, NixOS module, README install recipe, CI. Route: inline. Commit: 48e602a
 - T6 [S1-S3] Verify end to end: virtual source visible, audio flows with effects, nix build and flake check. Route: inline. Commit: af0a23a
 - T7 [S5, S2.7] Sound check: RT-owned clip recorder/player with a second processor, preview output, GUI hold-to-record, replay, preset-click replay. Route: worker. Commit: 4402c04
+- T8 [S5.1, S2.7] Unbounded sound check recording: RT <-> non-RT rings, clip stored by a feeder thread, 30 min cap, GUI shows elapsed time. Route: worker. Commit: -
 
 ## Log
 
@@ -40,3 +42,4 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 - L7 (user): "I'd like to be able how the output sounds like. I'm not sure about the UX for that". Options offered: Sound check (recommended), Live monitor only, Both with A/B compare. User chose "Sound check (recommended)".
 - L8 (evidence): `nix build .#default` exit 0 in 6m11s (checkPhase runs the tests); `result/bin/omashu-voice --help` prints the usage with --input/--preset/--palette; `result/share/applications/omashu-voice.desktop` installed.
 - L9 (evidence): sound check worker: preview ClipPlayer/PreviewControl unit tests, reset equivalence and reset+process zero-allocation tests green; hardware test green; clippy clean. Parent: 30 tests pass, release GUI starts inside `nix develop` (the worker's launch outside the dev shell lacked Wayland libraries). Preview audio only reaches the monitor ring; the virtual mic gets the live chain output first. Pending: the user tries it by ear.
+- L10 (user): "I should be able to record as much as I want. RN the recording is too small"
