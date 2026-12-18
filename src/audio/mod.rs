@@ -215,8 +215,10 @@ fn metadata_target_value(value: Option<&str>) -> Option<String> {
 
 /// Crash cleanup runs once for metadata observed while binding. Later events can be delayed
 /// echoes of routes queued by this engine, so they must never clear a live route.
+/// Only per-voice sources (`omashu-voice-<slug>`) are created by the Apps panel; the main
+/// "omashu-voice" source is a microphone users may select by hand, so it is never cleared.
 fn should_clear_startup_target(is_tracked: bool, target: Option<&str>) -> bool {
-    !is_tracked && target.is_some_and(is_omashu_source_name)
+    !is_tracked && target.is_some_and(|name| name != "omashu-voice" && is_omashu_source_name(name))
 }
 
 pub struct Config {
@@ -935,6 +937,9 @@ mod tests {
     fn startup_cleanup_only_clears_untracked_omashu_targets() {
         assert!(should_clear_startup_target(false, Some("omashu-voice-stale")));
         assert!(!should_clear_startup_target(false, Some("foreign-mic")));
+        // The main "Omashu Voice" mic is something users pick by hand; only per-voice sources
+        // are created by the Apps panel and can be crash leftovers.
+        assert!(!should_clear_startup_target(false, Some("omashu-voice")));
         assert!(!should_clear_startup_target(true, Some("omashu-voice-stale")));
     }
 

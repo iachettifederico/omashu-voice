@@ -3,12 +3,13 @@
 //!
 //! The original target is remembered for the whole lifetime of a stream, not read from
 //! metadata at the moment of a route: metadata events can be delayed echoes of this
-//! engine's own earlier writes. Only a non-Omashu value observed while this engine is not
-//! moving the stream counts as the user's own choice and replaces the remembered original.
+//! engine's own earlier writes. Every write this router emits is recorded as an expected
+//! echo; any other value observed while the stream is not moved is the user's own choice
+//! (even the main "Omashu Voice" mic) and replaces the remembered original.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
-use super::{MetadataOperation, MovedStreams, is_omashu_source_name, should_clear_startup_target};
+use super::{MetadataOperation, MovedStreams, should_clear_startup_target};
 
 #[derive(Default)]
 pub(super) struct Router {
@@ -21,17 +22,33 @@ pub(super) struct Router {
     ready: bool,
     /// Routes requested before the snapshot, replayed in order once it completes.
     pending: Vec<(u32, Option<String>)>,
+    /// Values this router wrote per subject whose metadata echo has not arrived yet, oldest first.
+    expected: BTreeMap<u32, VecDeque<Option<String>>>,
 }
 
 impl Router {
     /// Records a `target.object` metadata event (or initial snapshot entry) for `subject`.
     pub(super) fn observe(&mut self, subject: u32, value: Option<String>) {
-        let ours = value.as_deref().is_some_and(is_omashu_source_name);
-        if !ours && !self.moved.targets.contains_key(&subject) {
-            // A real choice (or the echo of a restore, which equals the original anyway).
+        let own_echo = self.expected.get_mut(&subject).is_some_and(|queue| {
+            // Earlier writes without an echo (no-op sets) are dropped with the matched one.
+            queue.iter().position(|written| *written == value).map(|index| queue.drain(..=index)).is_some()
+        });
+        if !own_echo && !self.moved.targets.contains_key(&subject) {
             self.originals.insert(subject, value.clone());
         }
         self.observed.insert(subject, value);
+    }
+
+    /// Records the values `operations` will write, so their echoes are recognized.
+    fn emit(&mut self, operations: Vec<MetadataOperation>) -> Vec<MetadataOperation> {
+        for operation in &operations {
+            let (stream_id, value) = match operation {
+                MetadataOperation::SetTarget { stream_id, target } => (*stream_id, Some(target.clone())),
+                MetadataOperation::ClearTarget { stream_id } => (*stream_id, None),
+            };
+            self.expected.entry(stream_id).or_default().push_back(value);
+        }
+        operations
     }
 
     /// Routes `stream_id` to `target`, or back to its original target with `None`.
@@ -42,7 +59,8 @@ impl Router {
             return Vec::new();
         }
         let original = self.originals.get(&stream_id).cloned().flatten();
-        self.moved.route(stream_id, target, original).into_iter().collect()
+        let operations = self.moved.route(stream_id, target, original).into_iter().collect();
+        self.emit(operations)
     }
 
     /// Marks the initial metadata snapshot complete: clears stale Omashu targets left by a
@@ -65,6 +83,7 @@ impl Router {
             self.observed.insert(stream_id, None);
             operations.push(MetadataOperation::ClearTarget { stream_id });
         }
+        let mut operations = self.emit(operations);
         for (stream_id, target) in std::mem::take(&mut self.pending) {
             operations.extend(self.route(stream_id, target));
         }
@@ -72,13 +91,17 @@ impl Router {
     }
 
     /// Restores every stream currently routed to the `target` voice source.
+    /// Queued routes to that voice are cancelled too: its source is about to disappear.
     pub(super) fn restore_target(&mut self, target: &str) -> Vec<MetadataOperation> {
-        self.moved.restore_target(target)
+        self.pending.retain(|(_, queued)| queued.as_deref() != Some(target));
+        let operations = self.moved.restore_target(target);
+        self.emit(operations)
     }
 
     /// Restores every moved stream (engine shutdown).
     pub(super) fn restore_all(&mut self) -> Vec<MetadataOperation> {
-        self.moved.restore_all()
+        let operations = self.moved.restore_all();
+        self.emit(operations)
     }
 
     /// Forgets a stream that disappeared, so a reused node id starts from scratch.
@@ -86,6 +109,7 @@ impl Router {
         self.moved.remove(stream_id);
         self.originals.remove(&stream_id);
         self.observed.remove(&stream_id);
+        self.expected.remove(&stream_id);
         self.pending.retain(|(id, _)| *id != stream_id);
     }
 }
@@ -193,5 +217,98 @@ mod tests {
         router.route(2, Some("omashu-voice-b".into()));
         assert_eq!(router.restore_target("omashu-voice-a"), vec![set(1, "mic-1")]);
         assert_eq!(router.restore_all(), vec![MetadataOperation::ClearTarget { stream_id: 2 }]);
+    }
+}
+
+#[cfg(test)]
+mod verifier_regressions {
+    use super::*;
+
+    fn set(target: &str) -> MetadataOperation {
+        MetadataOperation::SetTarget { stream_id: 7, target: target.into() }
+    }
+
+    fn ready() -> Router {
+        let mut router = Router::default();
+        assert!(router.snapshot_complete().is_empty());
+        router
+    }
+
+    // S2.6: a legitimate user choice must not be classified as an own echo.
+    #[test]
+    fn manual_omashu_original_is_restored() {
+        let mut router = ready();
+        router.observe(7, Some("omashu-voice".into()));
+        router.route(7, Some("omashu-voice-a".into()));
+        assert_eq!(router.route(7, None), vec![set("omashu-voice")]);
+    }
+
+    // S2.4/S2.6: removal must also cancel routes not yet applied.
+    #[test]
+    fn removed_voice_cannot_be_routed_after_snapshot() {
+        let mut router = Router::default();
+        router.observe(7, Some("usb-mic".into()));
+        let mut writes = router.route(7, Some("omashu-voice-a".into()));
+        writes.extend(router.restore_target("omashu-voice-a"));
+        writes.extend(router.snapshot_complete());
+        assert!(
+            writes.last().is_none_or(|op| *op != set("omashu-voice-a")),
+            "removed voice must never become the final route"
+        );
+        assert!(router.restore_all().is_empty());
+    }
+
+    // S2.6: restore echoes arriving during the next move are harmless.
+    #[test]
+    fn delayed_restore_echo_after_reroute_keeps_original() {
+        let mut router = ready();
+        router.observe(7, Some("usb-mic".into()));
+        router.route(7, Some("omashu-voice-a".into()));
+        router.route(7, None);
+        router.route(7, Some("omashu-voice-b".into()));
+        router.observe(7, Some("usb-mic".into()));
+        assert_eq!(router.restore_all(), vec![set("usb-mic")]);
+    }
+
+    // S2.6: the stated rule preserves the pre-move original.
+    #[test]
+    fn external_change_while_moved_keeps_pre_move_original() {
+        let mut router = ready();
+        router.observe(7, Some("usb-mic".into()));
+        router.route(7, Some("omashu-voice-a".into()));
+        router.observe(7, Some("headset-mic".into()));
+        assert_eq!(router.restore_all(), vec![set("usb-mic")]);
+    }
+
+    // S2.6: neither stale original nor moved state survives ID reuse.
+    #[test]
+    fn reused_id_uses_new_stream_original() {
+        let mut router = ready();
+        router.observe(7, Some("usb-mic".into()));
+        router.route(7, Some("omashu-voice-a".into()));
+        router.stream_removed(7);
+        router.observe(7, Some("headset-mic".into()));
+        router.route(7, Some("omashu-voice-b".into()));
+        assert_eq!(router.restore_all(), vec![set("headset-mic")]);
+    }
+
+    // S2.6: Engine exits immediately when this restore list is empty.
+    #[test]
+    fn quit_before_snapshot_has_no_applied_routes_to_restore() {
+        let mut router = Router::default();
+        router.observe(7, Some("usb-mic".into()));
+        assert!(router.route(7, Some("omashu-voice-a".into())).is_empty());
+        assert!(router.restore_all().is_empty());
+    }
+
+    // S2.4: repeated completion cannot clear an active route.
+    #[test]
+    fn duplicate_completion_preserves_live_route() {
+        let mut router = ready();
+        router.observe(7, Some("usb-mic".into()));
+        router.route(7, Some("omashu-voice-a".into()));
+        router.observe(7, Some("omashu-voice-a".into()));
+        assert!(router.snapshot_complete().is_empty());
+        assert_eq!(router.restore_all(), vec![set("usb-mic")]);
     }
 }
