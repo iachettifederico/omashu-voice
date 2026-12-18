@@ -34,6 +34,7 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 - T8 [S5.1, S2.7] Unbounded sound check recording: RT <-> non-RT rings, clip stored by a feeder thread, 30 min cap, GUI shows elapsed time. Route: worker. Commit: 199fd54
 - T9 [S6, S2.7] Robot control (monotone + ring mod), deeper and more robotic Vader, GUI slider. Route: worker. Commit: 35d73a6
 - T10 [S7] Settings persistence and named custom voices (save as, rename, delete). Route: worker after T9 (shares src/app.rs, src/params.rs). Commit: d59f6a6
+- T11 [S3] Publish: public GitHub repo, CI with Cachix push (omashu-voice cache), flake nixConfig and README binary-cache step. Route: inline. Commit: -
 
 ## Log
 
@@ -56,3 +57,4 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 - L17 (evidence): T9: 39 tests green incl. robot monotone spread, ring-mod sidebands, robot 0 bit-identical, override precedence; Vader RTF 0.091; clippy clean (35d73a6). Pending: user listens.
 - L18 (evidence): T10: 44 tests green incl. config round trip, corrupt file, atomic write, name validation, CLI override; tests did not touch the real ~/.config; clippy clean (d59f6a6).
 - L19 (user): "sounds better. How do I record?" and "something else I'd like is to see a list of all the windows that are using audio input and allow me to use a specific voice for each one of them, how hard would that be?". Answered: PipeWire exposes apps (streams), not windows; medium difficulty; awaiting go-ahead.
+- L20 (user): next features order: "yep, let's do 3, then 1, I'll leave 2 for later" (3 = publish like omashu-camera, 1 = a voice per app, 2 = more voices later). Choices: repo "iachettifederico/omashu-voice, public", odd/ notes "Keep them public", Cachix "New cache omashu-voice" (user creates the cache, gives the public key, sets CACHIX_AUTH_TOKEN).

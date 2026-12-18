@@ -30,9 +30,18 @@ jobs:
   nix:
     name: nix flake check + build
     runs-on: ubuntu-latest
+    env:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
+      # Pull from and push to the Cachix cache once the CACHIX_AUTH_TOKEN secret exists.
+      # Without the secret (forks, or before the cache is set up) the build still runs.
+      - uses: cachix/cachix-action@v18
+        if: env.CACHIX_AUTH_TOKEN != ''
+        with:
+          name: omashu-voice
+          authToken: ${{ env.CACHIX_AUTH_TOKEN }}
       # Evaluates the NixOS module check and the flake outputs.
       - run: nix flake check -L
       # Builds the package; its checkPhase runs the unit tests.
