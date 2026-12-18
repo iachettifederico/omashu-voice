@@ -323,7 +323,7 @@ fn create_output(
         "node.group" => group,
         "node.link-group" => group,
     };
-    if virtual_source { props.insert(*pw::keys::MEDIA_CLASS, "Audio/Source/Virtual"); }
+    if virtual_source { props.insert(*pw::keys::MEDIA_CLASS, "Audio/Source"); }
     let stream = pw::stream::StreamRc::new(core.clone(), stream_name, props)?;
     let listener = stream.add_local_listener_with_user_data(ring).process(|stream, ring| {
         let Some(mut buffer) = stream.dequeue_buffer() else { return; };
@@ -351,6 +351,9 @@ fn audio_format() -> [&'static Pod; 1] {
     info.set_format(AudioFormat::F32LE);
     info.set_rate(SAMPLE_RATE);
     info.set_channels(1);
+    let mut position = [0; spa::param::audio::MAX_CHANNELS];
+    position[0] = spa::sys::SPA_AUDIO_CHANNEL_MONO;
+    info.set_position(position);
     let values = pw::spa::pod::serialize::PodSerializer::serialize(
         std::io::Cursor::new(Vec::new()),
         &pw::spa::pod::Value::Object(pw::spa::pod::Object {

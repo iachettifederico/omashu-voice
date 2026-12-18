@@ -8,7 +8,7 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 
 - S1: "I can add voice effects to a mic or other device and I can select a new virtual microphone/input with the effects. Similar to what we did with omashu-camera, but for voice".
 - S2: Approved v1 scope ("yes, go ahead!" to this proposal): "the foundation plus the two clearest proofs: the virtual mic, the pitch/formant shifter, and the Chipmunk and Vader presets". Design derived from the proposal:
-  1. Virtual microphone: a PipeWire node `media.class = Audio/Source/Virtual` named "Omashu Voice"; no kernel module.
+  1. Virtual microphone: a PipeWire node `media.class = Audio/Source` named "Omashu Voice"; no kernel module (see L5).
   2. Input picker: any PipeWire audio source, default the system default source.
   3. Pitch detector (YIN) and a pitch + formant shifter (TD-PSOLA) with independent pitch (semitones) and formant controls.
   4. Basic effects: EQ filters, distortion, metallic "helmet" resonance, compressor, gain.
@@ -33,3 +33,4 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 - L2 (user): "one of the effects I'd like is the darth vader voice, anothe the chipmunk voice, an old man, an old lady and maybe we could play to turn a voice into an instrument and add some autotune .... is all of that possible?"
 - L3 (user): "yes, go ahead! Keep in mind that I will want to be able to install this app like we did with omashu-camera (in case it's useful to know before hand)"
 - L4 (evidence): PipeWire 1.6.11 with WirePlumber; default source and sink are the Yeti Nano. No libpipewire dev headers outside Nix; the flake devShell provides them. Decision: own YIN + TD-PSOLA instead of Signalsmith Stretch (lower latency, about 25 ms budget, no C++ dependency).
+- L5 (evidence): an output stream with `media.class = Audio/Source/Virtual` gets no ports (PipeWire log: `can't add port: -28, No space left on device`), so nothing links and the node stays suspended. With `Audio/Source` (the class PipeWire's virtual-source loopback examples use) the capture links to the mic, `pw-record --target omashu-voice` records audio, and `pactl list short sources` lists `omashu-voice float32le 1ch 48000Hz`. S2.1 updated accordingly.

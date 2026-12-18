@@ -38,7 +38,7 @@ fn publishes_records_switches_and_removes_virtual_microphone() {
     let sources = engine.sources();
     assert!(!sources.iter().any(|source| source.name == "omashu-voice"));
     assert!(dump_contains("omashu-voice"));
-    assert!(dump_contains("Audio/Source/Virtual"));
+    assert!(dump_contains("\"media.class\": \"Audio/Source\""));
 
     let recording = std::env::temp_dir().join(format!(
         "omashu-voice-{}-{}.wav", std::process::id(),

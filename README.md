@@ -10,7 +10,7 @@ Select it in Discord, Meet, OBS, or a browser like any other microphone.
   so the note you speak and the apparent size of your head move separately.
 - **Effects:** low/high cut, drive, metallic "helmet" resonance, compressor, gain.
 - **No kernel module:** the virtual microphone is a PipeWire node
-  (`media.class = Audio/Source/Virtual`) that exists while the app runs.
+  (`media.class = Audio/Source`) that exists while the app runs.
 - Themed from the omashu_os palette, with live reload.
 
 Requirements: Linux with PipeWire (and WirePlumber or another session manager).
@@ -142,7 +142,7 @@ Options (`cargo run --release -- --help`):
 ## How it works
 
 ```text
-mic ──► capture stream ──► VoiceChain ──► ring ──► "Omashu Voice" (Audio/Source/Virtual)
+mic ──► capture stream ──► VoiceChain ──► ring ──► "Omashu Voice" (Audio/Source)
                             │                 └──► monitor stream (optional)
               YIN pitch ─► PSOLA pitch/formant ─► filters ─► drive ─► helmet ─► compressor ─► gain
 ```
