@@ -17,15 +17,17 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
   7. Real-time safety: the audio callback does not allocate, lock or do I/O.
 - S3: "I will want to be able to install this app like we did with omashu-camera": flake package with `.desktop` entry, `nixosModules.default` with `programs.omashu-voice.enable`, overlay, README install recipe an agent can follow, CI workflow.
 - S4 (non-goals for v1, planned next): old man, old lady, voice to instrument, autotune ("maybe we could play to turn a voice into an instrument and add some autotune"). The engine must expose per-block pitch ratio so autotune can drive it later.
+- S5: Hear the output: "I'd like to be able how the output sounds like. I'm not sure about the UX for that". Chosen UX ("Sound check (recommended)"): "Hold a Record button and say a phrase (up to ~10 s). On release it plays back through the current voice. Clicking another preset replays the same clip with that voice, so you can compare voices on identical audio. Plus a Replay button. Live Monitor stays as is."
 
 ## Tasks
 
 - T1 [S2, S3] Scaffold: git, Cargo project, flake devShell (pipewire, libclang), DSP interface, theme module from omashu-camera. Route: inline. Commit: 190cd9a
-- T2 [S2.3-S2.5, S2.7] DSP: YIN, PSOLA shifter, effects, presets, chain, no-allocation test. Route: worker. Commit: -
-- T3 [S2.1, S2.2, S2.6, S2.7] PipeWire engine: capture stream, virtual source, monitor, source listing, meters. Route: worker. Commit: -
-- T4 [S2.6] GUI. Route: inline. Commit: -
-- T5 [S3] Flake package, NixOS module, README install recipe, CI. Route: inline. Commit: -
+- T2 [S2.3-S2.5, S2.7] DSP: YIN, PSOLA shifter, effects, presets, chain, no-allocation test. Route: worker (partial) then inline rewrite + worker tests. Commit: 75bcbe2
+- T3 [S2.1, S2.2, S2.6, S2.7] PipeWire engine: capture stream, virtual source, monitor, source listing, meters. Route: worker (partial x2) + inline fix. Commit: 48e602a, 2c8866e, af0a23a
+- T4 [S2.6] GUI. Route: inline. Commit: 48e602a
+- T5 [S3] Flake package, NixOS module, README install recipe, CI. Route: inline. Commit: 48e602a
 - T6 [S1-S3] Verify end to end: virtual source visible, audio flows with effects, nix build and flake check. Route: inline. Commit: -
+- T7 [S5, S2.7] Sound check: RT-owned clip recorder/player with a second processor, preview output, GUI hold-to-record, replay, preset-click replay. Route: worker. Commit: -
 
 ## Log
 
@@ -34,3 +36,6 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 - L3 (user): "yes, go ahead! Keep in mind that I will want to be able to install this app like we did with omashu-camera (in case it's useful to know before hand)"
 - L4 (evidence): PipeWire 1.6.11 with WirePlumber; default source and sink are the Yeti Nano. No libpipewire dev headers outside Nix; the flake devShell provides them. Decision: own YIN + TD-PSOLA instead of Signalsmith Stretch (lower latency, about 25 ms budget, no C++ dependency).
 - L5 (evidence): an output stream with `media.class = Audio/Source/Virtual` gets no ports (PipeWire log: `can't add port: -28, No space left on device`), so nothing links and the node stays suspended. With `Audio/Source` (the class PipeWire's virtual-source loopback examples use) the capture links to the mic, `pw-record --target omashu-voice` records audio, and `pactl list short sources` lists `omashu-voice float32le 1ch 48000Hz`. S2.1 updated accordingly.
+- L6 (evidence): 26 tests green (YIN, PSOLA pitch +7/-4/+12 st within 2%, formant centroid, identity/bypass, block-size independence, safety, effects, presets, glide, zero allocations in set+process), clippy clean, `nix flake check` passes. Vader real-time factor 0.096 (release). Hardware test: node published, pw-record gets audio, switching input to a named source and back to default keeps the node, node removed on drop. Live GUI with `--preset vader`: valid F32 mono audio from omashu-voice; with `node.latency = 256/48000` the graph runs at quantum 256 (was 2048). Pending: a human listens to Chipmunk/Vader and checks the window.
+- L7 (user): "I'd like to be able how the output sounds like. I'm not sure about the UX for that". Options offered: Sound check (recommended), Live monitor only, Both with A/B compare. User chose "Sound check (recommended)".
+- L8 (evidence): `nix build .#default` exit 0 in 6m11s (checkPhase runs the tests); `result/bin/omashu-voice --help` prints the usage with --input/--preset/--palette; `result/share/applications/omashu-voice.desktop` installed.
