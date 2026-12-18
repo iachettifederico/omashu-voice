@@ -2,6 +2,7 @@
 //! "Omashu Voice" virtual microphone (plus an optional headphone monitor).
 
 pub mod preview;
+mod router;
 pub use preview::{ClipPlayer, PreviewControl, PreviewFeeder};
 
 use std::{
@@ -443,10 +444,9 @@ fn run_engine(
         let selected_input = Rc::new(RefCell::new(config.input.clone()));
 
         let metadata: DefaultMetadata = Rc::new(RefCell::new(None));
-        let moved_streams = Rc::new(RefCell::new(MovedStreams::default()));
-        // This cache supplies the target that existed before this engine first moves a stream.
-        // It also records every metadata event, but only the initial snapshot is crash-cleaned.
-        let target_metadata = Rc::new(RefCell::new(BTreeMap::<u32, Option<String>>::new()));
+        // Owns moved streams, their original targets, and routes queued before the initial
+        // metadata snapshot (see router.rs).
+        let router = Rc::new(RefCell::new(router::Router::default()));
         let startup_cleanup_pending = Rc::new(Cell::new(None));
         let registry_sources = Arc::clone(&sources);
         let registry_apps = Arc::clone(&apps);
@@ -457,16 +457,15 @@ fn run_engine(
         let remove_apps = Arc::clone(&apps);
         let remove_update = Rc::clone(&update);
         let metadata_for_remove = Rc::clone(&metadata);
-        let moved_for_remove = Rc::clone(&moved_streams);
+        let router_for_remove = Rc::clone(&router);
         let registry = core.get_registry_rc()?;
         let registry_for_metadata = registry.clone();
         let metadata_for_registry = Rc::clone(&metadata);
         let startup_metadata = Rc::clone(&metadata);
-        let metadata_targets = Rc::clone(&target_metadata);
-        let startup_targets = Rc::clone(&target_metadata);
+        let metadata_router = Rc::clone(&router);
+        let startup_router = Rc::clone(&router);
         let startup_pending = Rc::clone(&startup_cleanup_pending);
         let startup_pending_for_done = Rc::clone(&startup_cleanup_pending);
-        let startup_moved = Rc::clone(&moved_streams);
         let quit_after_sync = Rc::new(Cell::new(None));
         let done_loop = mainloop.clone();
         let done_pending = Rc::clone(&quit_after_sync);
@@ -474,11 +473,9 @@ fn run_engine(
             if id != pw::core::PW_ID_CORE { return; }
             if startup_pending_for_done.get() == Some(sequence) {
                 startup_pending_for_done.set(None);
-                for (subject, target) in startup_targets.borrow().iter() {
-                    if should_clear_startup_target(startup_moved.borrow().targets.contains_key(subject), target.as_deref())
-                        && let Some((_, metadata)) = startup_metadata.borrow().as_ref() {
-                        metadata.set_property(*subject, "target.object", None, None);
-                    }
+                let operations = startup_router.borrow_mut().snapshot_complete();
+                if let Some((_, metadata)) = startup_metadata.borrow().as_ref() {
+                    for operation in operations { apply_metadata_operation(metadata, operation); }
                 }
             }
             if done_pending.get() == Some(sequence) { done_loop.quit(); }
@@ -493,10 +490,10 @@ fn run_engine(
                     match registry_for_metadata.bind::<pw::metadata::Metadata, _>(object) {
                         Ok(bound) => {
                             let bound = Rc::new(bound);
-                            let targets = Rc::clone(&metadata_targets);
+                            let router = Rc::clone(&metadata_router);
                             let listener = bound.add_listener_local().property(move |subject, key, _type_, value| {
                                 if key == Some("target.object") {
-                                    targets.borrow_mut().insert(subject, metadata_target_value(value));
+                                    router.borrow_mut().observe(subject, metadata_target_value(value));
                                 }
                                 0
                             }).register();
@@ -528,7 +525,7 @@ fn run_engine(
             .global_remove(move |id| {
                 let source_removed = remove_sources.lock().expect("engine source mutex poisoned").remove(&id).is_some();
                 let app_removed = remove_apps.lock().expect("engine apps mutex poisoned").remove(&id).is_some();
-                moved_for_remove.borrow_mut().remove(id);
+                router_for_remove.borrow_mut().stream_removed(id);
                 if metadata_for_remove.borrow().as_ref().is_some_and(|(metadata_id, _)| *metadata_id == id) {
                     *metadata_for_remove.borrow_mut() = None;
                 }
@@ -543,8 +540,7 @@ fn run_engine(
         let command_loop = mainloop.clone();
         let command_core = core.clone();
         let command_metadata = Rc::clone(&metadata);
-        let command_moved_streams = Rc::clone(&moved_streams);
-        let command_targets = Rc::clone(&target_metadata);
+        let command_router = Rc::clone(&router);
         let command_group = group.clone();
         let command_monitor = Arc::clone(&monitor_ring);
         let command_monitor_state = Rc::clone(&monitor);
@@ -556,7 +552,7 @@ fn run_engine(
         let command_quit_after_sync = Rc::clone(&quit_after_sync);
         let _commands = receiver.attach(mainloop.loop_(), move |command| match command {
             Command::Quit => {
-                let operations = command_moved_streams.borrow_mut().restore_all();
+                let operations = command_router.borrow_mut().restore_all();
                 let Some(metadata) = command_metadata.borrow().as_ref().map(|(_, metadata)| Rc::clone(metadata)) else {
                     command_loop.quit();
                     return;
@@ -568,8 +564,9 @@ fn run_engine(
             }
             Command::RouteApp(stream_id, target) => {
                 let Some(metadata) = command_metadata.borrow().as_ref().map(|(_, metadata)| Rc::clone(metadata)) else { return; };
-                let original_target = command_targets.borrow().get(&stream_id).cloned().flatten();
-                if let Some(operation) = command_moved_streams.borrow_mut().route(stream_id, target, original_target) {
+                // Routes before the initial snapshot are queued inside the router and replayed
+                // when it completes, so the original target is always known.
+                for operation in command_router.borrow_mut().route(stream_id, target) {
                     apply_metadata_operation(&metadata, operation);
                 }
             },
@@ -585,7 +582,7 @@ fn run_engine(
             }
             Command::RemoveVoice { key, node_name } => {
                 if let Some(metadata) = command_metadata.borrow().as_ref().map(|(_, metadata)| Rc::clone(metadata)) {
-                    for operation in command_moved_streams.borrow_mut().restore_target(&node_name) {
+                    for operation in command_router.borrow_mut().restore_target(&node_name) {
                         apply_metadata_operation(&metadata, operation);
                     }
                 }
