@@ -1,13 +1,16 @@
 //! PipeWire I/O: captures the selected source, processes it, and publishes the result as the
 //! "Omashu Voice" virtual microphone (plus an optional headphone monitor).
 
+pub mod preview;
+pub use preview::{ClipPlayer, PreviewControl};
+
 use std::{
     cell::{RefCell, UnsafeCell},
     collections::BTreeMap,
     ffi::CString,
     rc::Rc,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     thread::JoinHandle,
@@ -25,6 +28,9 @@ const MAX_QUANTUM: usize = 8_192;
 /// Requested graph quantum: 256 samples at 48 kHz.
 const NODE_LATENCY: &str = "256/48000";
 const RING_CAPACITY: usize = MAX_QUANTUM * 2;
+const PREVIEW_SECONDS: usize = 10;
+/// Covers VoiceChain's 30 ms latency and a short release tail.
+const PREVIEW_TAIL: usize = SAMPLE_RATE as usize / 20;
 
 /// The real-time processor supplied by the DSP layer.
 ///
@@ -32,6 +38,8 @@ const RING_CAPACITY: usize = MAX_QUANTUM * 2;
 /// with a passthrough processor and keeps the audio boundary independent of DSP construction.
 pub trait Processor: Send + 'static {
     fn process(&mut self, settings: &Settings, input: &[f32], output: &mut [f32]);
+    /// Clears streaming state before a sound-check replay.
+    fn reset(&mut self);
     fn pitch_hz(&self) -> Option<f32>;
 }
 
@@ -66,6 +74,7 @@ pub struct Config {
 enum Command {
     SelectInput(Option<String>),
     SetMonitor(bool),
+    EnsureMonitor,
     Quit,
 }
 
@@ -74,6 +83,8 @@ pub struct Engine {
     commands: pw::channel::Sender<Command>,
     status: Arc<Mutex<Status>>,
     sources: Arc<Mutex<BTreeMap<u32, SourceInfo>>>,
+    preview: PreviewControl,
+    live_monitor: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -85,26 +96,34 @@ impl Engine {
         params: Arc<Params>,
         meters: Arc<Meters>,
         processor: Box<dyn Processor>,
+        preview_processor: Box<dyn Processor>,
         on_update: impl Fn() + Send + 'static,
     ) -> Self {
         let (commands, receiver) = pw::channel::channel();
+        let preview = PreviewControl::new(SAMPLE_RATE as usize * PREVIEW_SECONDS, SAMPLE_RATE);
+        let live_monitor = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(Status::Starting));
         let sources = Arc::new(Mutex::new(BTreeMap::new()));
         let thread_status = Arc::clone(&status);
         let thread_sources = Arc::clone(&sources);
+        let thread_preview = preview.clone();
+        let thread_live_monitor = Arc::clone(&live_monitor);
         let thread = std::thread::spawn(move || {
             run_engine(
                 config,
                 params,
                 meters,
                 processor,
+                preview_processor,
+                thread_preview,
+                thread_live_monitor,
                 receiver,
                 thread_status,
                 thread_sources,
                 Box::new(on_update),
             );
         });
-        Self { commands, status, sources, thread: Some(thread) }
+        Self { commands, status, sources, preview, live_monitor, thread: Some(thread) }
     }
 
     pub fn status(&self) -> Status {
@@ -123,8 +142,27 @@ impl Engine {
 
     /// Plays the processed voice to the default output so the user can hear it.
     pub fn set_monitor(&self, enabled: bool) {
+        self.live_monitor.store(enabled, Ordering::Release);
         let _ = self.commands.send(Command::SetMonitor(enabled));
     }
+
+    pub fn preview(&self) -> &PreviewControl { &self.preview }
+
+    pub fn start_recording(&self) {
+        self.preview.start_recording();
+        let _ = self.commands.send(Command::EnsureMonitor);
+    }
+
+    pub fn stop_recording(&self) { self.preview.stop_recording(); }
+
+    pub fn replay(&self) {
+        if self.preview.has_clip() {
+            self.preview.replay();
+            let _ = self.commands.send(Command::EnsureMonitor);
+        }
+    }
+
+    pub fn stop_preview(&self) { self.preview.stop(); }
 }
 
 impl Drop for Engine {
@@ -143,6 +181,8 @@ struct CaptureData {
     params: Arc<Params>,
     meters: Arc<Meters>,
     processor: Box<dyn Processor>,
+    preview: ClipPlayer,
+    live_monitor: Arc<AtomicBool>,
     virtual_ring: Arc<SpscRing>,
     monitor_ring: Arc<SpscRing>,
 }
@@ -153,6 +193,9 @@ fn run_engine(
     params: Arc<Params>,
     meters: Arc<Meters>,
     processor: Box<dyn Processor>,
+    preview_processor: Box<dyn Processor>,
+    preview_control: PreviewControl,
+    live_monitor: Arc<AtomicBool>,
     receiver: pw::channel::Receiver<Command>,
     status: Arc<Mutex<Status>>,
     sources: Arc<Mutex<BTreeMap<u32, SourceInfo>>>,
@@ -174,7 +217,8 @@ fn run_engine(
         )?;
         let capture = Rc::new(RefCell::new(Some(create_capture(
             &core, config.input.clone(), &group, Arc::clone(&params), Arc::clone(&meters),
-            processor, Arc::clone(&virtual_ring), Arc::clone(&monitor_ring),
+            processor, ClipPlayer::new(preview_processor, preview_control, MAX_QUANTUM, PREVIEW_TAIL),
+            live_monitor, Arc::clone(&virtual_ring), Arc::clone(&monitor_ring),
         )?)));
         let monitor: Rc<RefCell<Option<OutputStream>>> = Rc::new(RefCell::new(None));
 
@@ -216,7 +260,13 @@ fn run_engine(
                 let mut monitor = command_monitor_state.borrow_mut();
                 if enabled && monitor.is_none() {
                     *monitor = create_output(&command_core, "omashu-voice-monitor", "omashu-voice-monitor", "Omashu Voice Monitor", &command_group, Arc::clone(&command_monitor), false).ok();
-                } else if !enabled { *monitor = None; }
+                }
+            }
+            Command::EnsureMonitor => {
+                let mut monitor = command_monitor_state.borrow_mut();
+                if monitor.is_none() {
+                    *monitor = create_output(&command_core, "omashu-voice-monitor", "omashu-voice-monitor", "Omashu Voice Monitor", &command_group, Arc::clone(&command_monitor), false).ok();
+                }
             }
             Command::SelectInput(input) => {
                 // The capture stream and listener (including its processor) stay alive. This runs
@@ -249,6 +299,8 @@ fn create_capture(
     params: Arc<Params>,
     meters: Arc<Meters>,
     processor: Box<dyn Processor>,
+    preview: ClipPlayer,
+    live_monitor: Arc<AtomicBool>,
     virtual_ring: Arc<SpscRing>,
     monitor_ring: Arc<SpscRing>,
 ) -> Result<CaptureStream, pw::Error> {
@@ -264,7 +316,7 @@ fn create_capture(
     if let Some(input) = input { props.insert("target.object", input); }
     let stream = pw::stream::StreamRc::new(core.clone(), "omashu-voice-capture", props)?;
     let listener = stream.add_local_listener_with_user_data(CaptureData {
-        params, meters, processor, virtual_ring, monitor_ring,
+        params, meters, processor, preview, live_monitor, virtual_ring, monitor_ring,
     }).process(|stream, data| {
         let Some(mut buffer) = stream.dequeue_buffer() else { return; };
         let Some(raw) = buffer.datas_mut().first_mut() else { return; };
@@ -279,7 +331,11 @@ fn create_capture(
         data.meters.output_peak.store(processed[..count].iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs())));
         data.meters.pitch_hz.store(data.processor.pitch_hz().unwrap_or(0.0));
         data.virtual_ring.push_slice(&processed[..count]);
-        data.monitor_ring.push_slice(&processed[..count]);
+        let was_playing = data.preview.is_playing();
+        data.preview.process(&settings, input, &mut processed[..count]);
+        if was_playing || data.preview.is_playing() || data.live_monitor.load(Ordering::Acquire) {
+            data.monitor_ring.push_slice(&processed[..count]);
+        }
     }).register()?;
     let mut format = audio_format();
     stream.connect(spa::utils::Direction::Input, None, pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS | pw::stream::StreamFlags::RT_PROCESS, &mut format)?;

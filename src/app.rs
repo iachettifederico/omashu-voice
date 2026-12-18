@@ -25,6 +25,7 @@ pub struct App {
     preset: Option<Preset>,
     input: Option<String>,
     monitor: bool,
+    record_down: bool,
     input_meter: MeterBallistics,
     output_meter: MeterBallistics,
     theme: Option<ThemeWatcher>,
@@ -51,6 +52,7 @@ impl App {
             preset,
             input,
             monitor: false,
+            record_down: false,
             input_meter: MeterBallistics::default(),
             output_meter: MeterBallistics::default(),
             theme,
@@ -76,6 +78,35 @@ impl App {
         self.settings = Settings { bypass, ..preset.settings() };
         self.preset = Some(preset);
         self.params.store(&self.settings);
+        if self.engine.preview().has_clip() { self.engine.replay(); }
+    }
+
+    fn sound_check(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Sound check").strong());
+        let preview = self.engine.preview();
+        let recording = preview.is_recording();
+        let playing = preview.is_playing();
+        ui.horizontal(|ui| {
+            let label = if recording { "Recording…" } else { "Hold to record" };
+            let response = ui.add(egui::Button::new(label).min_size(Vec2::new(120.0, 32.0)));
+            let down = response.is_pointer_button_down_on();
+            if down && !self.record_down { self.engine.start_recording(); }
+            if !down && self.record_down { self.engine.stop_recording(); }
+            self.record_down = down;
+            if ui.add_enabled(preview.has_clip(), egui::Button::new("Replay")).clicked() { self.engine.replay(); }
+            if ui.add_enabled(recording || playing, egui::Button::new("Stop")).clicked() {
+                self.record_down = false;
+                self.engine.stop_preview();
+            }
+        });
+        if recording {
+            ui.label(format!("Recording… {:.1} s", preview.recorded_seconds()));
+            ui.add(egui::ProgressBar::new((preview.recorded_seconds() / preview.capacity_seconds()).clamp(0.0, 1.0)).text("Up to 10 s"));
+        } else if playing {
+            ui.label("Playing…");
+            ui.add(egui::ProgressBar::new(preview.progress()));
+        }
+        ui.small("Hold to record a phrase, release to hear it with the current voice. Pick another voice to hear the same clip again.");
     }
 
     fn presets(&mut self, ui: &mut egui::Ui) {
@@ -200,6 +231,8 @@ impl eframe::App for App {
             ui.heading("Omashu Voice");
             ui.add_space(8.0);
             self.presets(ui);
+            ui.add_space(12.0);
+            self.sound_check(ui);
             ui.add_space(12.0);
             self.sliders(ui);
             ui.add_space(12.0);

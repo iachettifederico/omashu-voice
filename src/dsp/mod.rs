@@ -102,6 +102,15 @@ impl VoiceChain {
         }
     }
 
+    /// Clears all streaming DSP state without allocating. The next `set` snaps controls.
+    pub fn reset(&mut self) {
+        self.shifter.reset();
+        self.reset_effects();
+        self.initialized = false;
+        self.pitch_override = None;
+        self.n = 0;
+    }
+
     /// Overrides the pitch ratio set by `Settings::pitch_semitones` (for autotune);
     /// `None` returns control to the settings.
     pub fn override_pitch_ratio(&mut self, ratio: Option<f32>) {

@@ -13,6 +13,8 @@ impl Processor for VoiceChain {
         VoiceChain::process(self, input, output);
     }
 
+    fn reset(&mut self) { VoiceChain::reset(self); }
+
     fn pitch_hz(&self) -> Option<f32> {
         self.detected_pitch_hz()
     }

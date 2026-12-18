@@ -189,6 +189,22 @@ fn presets_are_documented_recipes() {
 }
 
 #[test]
+fn reset_matches_a_fresh_chain_for_the_same_input() {
+    let settings = Preset::Vader.settings();
+    let input = saw(150.0, 0.3, 8_192);
+    let mut reset_chain = VoiceChain::new(RATE);
+    let mut warmup = vec![0.0; input.len()];
+    reset_chain.set(&settings);
+    reset_chain.process(&input, &mut warmup);
+    reset_chain.reset();
+    reset_chain.set(&settings);
+    let mut reset_output = vec![0.0; input.len()];
+    reset_chain.process(&input, &mut reset_output);
+    let (_, fresh_output) = render(settings, &input, 256);
+    assert_eq!(reset_output, fresh_output);
+}
+
+#[test]
 fn preset_glide_has_no_large_discontinuity() {
     let input = sine(150.0, 0.3, RATE as usize * 2);
     let mut chain = VoiceChain::new(RATE);

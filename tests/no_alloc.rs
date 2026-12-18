@@ -41,7 +41,7 @@ fn allocations_while(action: impl FnOnce()) -> usize {
 }
 
 #[test]
-fn voice_chain_set_and_process_allocate_nothing_after_warmup() {
+fn voice_chain_set_reset_and_process_allocate_nothing_after_warmup() {
     for block_size in [1, 64, 256, 1_024, 4_096] {
         let mut chain = VoiceChain::new(RATE);
         let input = vec![0.1; block_size];
@@ -52,6 +52,7 @@ fn voice_chain_set_and_process_allocate_nothing_after_warmup() {
         for preset in Preset::ALL {
             let allocations = allocations_while(|| {
                 chain.set(&preset.settings());
+                chain.reset();
                 chain.process(&input, &mut output);
             });
             assert_eq!(allocations, 0, "{preset:?}, block size {block_size}");

@@ -11,6 +11,7 @@ use omashu_voice::{audio::{Config, Engine, Processor, Status}, params::{Meters, 
 struct Passthrough;
 impl Processor for Passthrough {
     fn process(&mut self, _: &Settings, input: &[f32], output: &mut [f32]) { output.copy_from_slice(input); }
+    fn reset(&mut self) {}
     fn pitch_hz(&self) -> Option<f32> { None }
 }
 
@@ -30,7 +31,8 @@ fn dump_contains(needle: &str) -> bool {
 fn publishes_records_switches_and_removes_virtual_microphone() {
     let engine = Engine::start(
         Config { node_name: "omashu-voice".into(), description: "Omashu Voice".into(), input: None, sample_rate: 48_000 },
-        Arc::new(Params::new(Settings::default())), Arc::new(Meters::default()), Box::new(Passthrough), || {},
+        Arc::new(Params::new(Settings::default())), Arc::new(Meters::default()),
+        Box::new(Passthrough), Box::new(Passthrough), || {},
     );
     wait_until(Duration::from_secs(3), || engine.status() != Status::Starting);
     assert_eq!(engine.status(), Status::Running);

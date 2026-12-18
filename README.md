@@ -136,7 +136,8 @@ Options (`cargo run --release -- --help`):
 - **Drive**, **Helmet**, **Low cut**, **High cut**, **Compress**, and **Gain** shape the tone.
 - **Input** chooses the captured source; **System default** follows the default source.
 - **Bypass** passes your voice through untouched with the same delay.
-- **Monitor** plays the processed voice on the default output so you can hear it.
+- **Sound check:** hold **Record** to capture up to 10 seconds, then release to hear the clip through the current voice. Choose another preset or use **Replay** to compare that same phrase; **Stop** ends recording or playback.
+- **Monitor** plays the live processed voice on the default output so you can hear it.
 - The meters show input and output peaks, plus the detected pitch and note.
 
 ## How it works

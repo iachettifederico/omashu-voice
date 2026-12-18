@@ -14,6 +14,8 @@ impl Processor for Passthrough {
         output.copy_from_slice(input);
     }
 
+    fn reset(&mut self) {}
+
     fn pitch_hz(&self) -> Option<f32> { None }
 }
 
@@ -27,6 +29,7 @@ fn main() {
         },
         Arc::new(Params::new(Settings::default())),
         Arc::new(Meters::default()),
+        Box::new(Passthrough),
         Box::new(Passthrough),
         || {},
     );

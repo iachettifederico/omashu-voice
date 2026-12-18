@@ -70,7 +70,8 @@ fn main() -> Result<()> {
                 sample_rate: SAMPLE_RATE,
             };
             let processor = Box::new(VoiceChain::new(SAMPLE_RATE as f32));
-            let engine = Engine::start(config, params.clone(), meters.clone(), processor, move || ctx.request_repaint());
+            let preview_processor = Box::new(VoiceChain::new(SAMPLE_RATE as f32));
+            let engine = Engine::start(config, params.clone(), meters.clone(), processor, preview_processor, move || ctx.request_repaint());
             Ok(Box::new(App::new(&cc.egui_ctx, engine, params, meters, input, theme)))
         }),
     )

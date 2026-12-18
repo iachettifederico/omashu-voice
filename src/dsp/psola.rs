@@ -79,6 +79,23 @@ impl Shifter {
         self.latency
     }
 
+    /// Clears streaming samples, pitch tracking, and overlap-add state without allocating.
+    pub fn reset(&mut self) {
+        self.input.fill(0.0);
+        self.acc.fill(0.0);
+        self.weight.fill(0.0);
+        self.frame.fill(0.0);
+        self.n = 0;
+        self.period = self.unvoiced_period;
+        self.detected = None;
+        self.unvoiced_hops = PITCH_HOLD_HOPS;
+        self.next_mark = self.latency as f64;
+        self.analysis_mark = 0.0;
+        self.ratio = 1.0;
+        self.formant = 1.0;
+        self.formant_previous = 0.0;
+    }
+
     /// Last detected pitch in Hz, `None` when unvoiced.
     pub fn detected_hz(&self) -> Option<f32> {
         self.detected
