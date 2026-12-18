@@ -39,16 +39,33 @@ impl Router {
         self.observed.insert(subject, value);
     }
 
-    /// Records the values `operations` will write, so their echoes are recognized.
+    /// Drops writes that would not change the value, and records the rest as expected echoes.
+    /// PipeWire emits no event for a write of the value already present, so a recorded no-op
+    /// would wait forever and later swallow a genuine identical user choice.
     fn emit(&mut self, operations: Vec<MetadataOperation>) -> Vec<MetadataOperation> {
-        for operation in &operations {
-            let (stream_id, value) = match operation {
-                MetadataOperation::SetTarget { stream_id, target } => (*stream_id, Some(target.clone())),
-                MetadataOperation::ClearTarget { stream_id } => (*stream_id, None),
-            };
-            self.expected.entry(stream_id).or_default().push_back(value);
-        }
         operations
+            .into_iter()
+            .filter(|operation| {
+                let (stream_id, value) = match operation {
+                    MetadataOperation::SetTarget { stream_id, target } => (*stream_id, Some(target.clone())),
+                    MetadataOperation::ClearTarget { stream_id } => (*stream_id, None),
+                };
+                if self.effective(stream_id) == value {
+                    return false;
+                }
+                self.expected.entry(stream_id).or_default().push_back(value);
+                true
+            })
+            .collect()
+    }
+
+    /// The value metadata will hold once pending own writes land: the latest pending write,
+    /// else the last observed value (absent means unset).
+    fn effective(&self, stream_id: u32) -> Option<String> {
+        match self.expected.get(&stream_id).and_then(VecDeque::back) {
+            Some(pending) => pending.clone(),
+            None => self.observed.get(&stream_id).cloned().flatten(),
+        }
     }
 
     /// Routes `stream_id` to `target`, or back to its original target with `None`.
@@ -80,7 +97,6 @@ impl Router {
         for stream_id in stale {
             // The pre-crash original is unknown; the stream falls back to the default source.
             self.originals.insert(stream_id, None);
-            self.observed.insert(stream_id, None);
             operations.push(MetadataOperation::ClearTarget { stream_id });
         }
         let mut operations = self.emit(operations);
@@ -310,5 +326,58 @@ mod verifier_regressions {
         router.observe(7, Some("omashu-voice-a".into()));
         assert!(router.snapshot_complete().is_empty());
         assert_eq!(router.restore_all(), vec![set("usb-mic")]);
+    }
+}
+
+#[cfg(test)]
+mod independent_noop_regression {
+    use super::*;
+
+    // From the fresh review (L15). The restore at step 4 would write the value already in
+    // metadata; PipeWire emits no event for that, so the router skips the write instead of
+    // waiting for an echo that never comes (the reviewer's version expected it emitted).
+    #[test]
+    fn no_op_restore_must_not_swallow_later_user_choice() {
+        let mut router = Router::default();
+        assert!(router.snapshot_complete().is_empty());
+
+        router.observe(7, Some("usb-mic".into()));
+        router.route(7, Some("omashu-voice-a".into()));
+        router.observe(7, Some("omashu-voice-a".into()));
+
+        // A user changes the target while moved; restoring USB is now a no-op.
+        router.observe(7, Some("usb-mic".into()));
+        assert!(router.route(7, None).is_empty(), "a no-op restore writes nothing");
+
+        // These are genuine user choices while NOT moved.
+        router.observe(7, Some("headset-mic".into()));
+        router.observe(7, Some("usb-mic".into()));
+
+        router.route(7, Some("omashu-voice-b".into()));
+        assert_eq!(
+            router.restore_all(),
+            vec![MetadataOperation::SetTarget { stream_id: 7, target: "usb-mic".into() }]
+        );
+    }
+
+    // Every write the router emits changes the effective value (latest pending own write,
+    // else the last observed value), so PipeWire answers each one with exactly one event.
+    #[test]
+    fn writes_equal_to_the_current_value_are_skipped() {
+        let mut router = Router::default();
+        assert!(router.snapshot_complete().is_empty());
+        router.observe(7, Some("usb-mic".into()));
+        router.route(7, Some("omashu-voice-a".into()));
+        // Route to A again before its echo: A is already the pending value.
+        assert!(router.route(7, Some("omashu-voice-a".into())).is_empty());
+        router.observe(7, Some("omashu-voice-a".into()));
+        assert_eq!(
+            router.route(7, None),
+            vec![MetadataOperation::SetTarget { stream_id: 7, target: "usb-mic".into() }]
+        );
+        // Unset original on a never-observed stream: restoring writes nothing new.
+        router.route(8, Some("omashu-voice-a".into()));
+        router.observe(8, Some("omashu-voice-a".into()));
+        assert_eq!(router.route(8, None), vec![MetadataOperation::ClearTarget { stream_id: 8 }]);
     }
 }
