@@ -1,0 +1,30 @@
+# Per-app voices
+
+List the applications that are capturing audio and let the user pick a voice for each one.
+Omashu Voice runs one effect chain and one virtual source per voice in use and routes each
+app's capture stream to its voice, restoring the original routing when it stops.
+
+## Specs
+
+- S1: "see a list of all the windows that are using audio input and allow me to use a specific voice for each one of them". PipeWire exposes applications (capture streams with `application.name`), not windows; the list shows apps (L2).
+- S2 (design, from the proposal the user accepted as feature 1, L3):
+  1. The app lists every capture stream (`media.class = Stream/Input/Audio`) live, excluding Omashu Voice's own streams, showing the application name (and media name when a browser opens several).
+  2. Each app gets a choice: "Real mic (no effect)", a built-in voice, or a saved custom voice.
+  3. One effect chain and one virtual source per voice in use, created on demand and removed when unused. The existing "Omashu Voice" virtual microphone keeps working with the main voice.
+  4. Routing moves the app's stream to its voice's virtual source the way pavucontrol moves streams (`target.object` in the default metadata), so the app does not need to select "Omashu Voice".
+  5. Choices are remembered per application name in the settings file and re-applied when the app opens a mic again.
+  6. When Omashu Voice exits (or a choice returns to "Real mic"), every moved stream returns to its original source.
+- S3: Real-time safety as in v1 S2.7: audio callbacks never allocate, lock, or do I/O.
+
+## Tasks
+
+- T1 [S2.1, S2.4, S2.6] Engine: track capture streams from the registry; move/restore a stream via default metadata; restore on drop. Hardware test with `pw-record` as the app. Route: worker. Commit: -
+- T2 [S2.3, S3] Engine: multiple voice chains and virtual sources created on demand. Route: worker. Commit: -
+- T3 [S2.2, S2.5] GUI "Apps" panel and per-app persistence in settings.conf. Route: worker. Commit: -
+- T4 [S1-S3] Verify: independent review (risk item 4, and routing of other apps), live check with a browser or pw-record. Route: verify. Commit: -
+
+## Log
+
+- L1 (user): "something else I'd like is to see a list of all the windows that are using audio input and allow me to use a specific voice for each one of them, how hard would that be?"
+- L2 (answer): PipeWire knows apps (streams), not windows; medium difficulty; design as in S2.
+- L3 (user): "yep, let's do 3, then 1, I'll leave 2 for later" (1 = a voice per app, after publishing).
