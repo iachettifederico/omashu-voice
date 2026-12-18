@@ -377,9 +377,11 @@ mod tests {
             });
             if !release_early {
                 control.stop_recording();
-                control.step();
-                assert_eq!(control.shared.recorded.load(Ordering::Acquire), 1);
             }
+            // The concurrent step may finish before the new sample is queued; the real feeder
+            // runs again 10 ms later, so give it that next step before checking the output.
+            control.step();
+            assert_eq!(control.shared.recorded.load(Ordering::Acquire), 1);
             let mut out = [0.0];
             player.process(&Settings::default(), &[], &mut out);
             assert_eq!(out, [0.5], "Gain must process the new 0.25 sample");
