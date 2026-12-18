@@ -22,6 +22,8 @@ use crate::params::{Meters, Params, Settings};
 
 const SAMPLE_RATE: u32 = 48_000;
 const MAX_QUANTUM: usize = 8_192;
+/// Requested graph quantum: 256 samples at 48 kHz.
+const NODE_LATENCY: &str = "256/48000";
 const RING_CAPACITY: usize = MAX_QUANTUM * 2;
 
 /// The real-time processor supplied by the DSP layer.
@@ -256,6 +258,8 @@ fn create_capture(
         *pw::keys::MEDIA_ROLE => "Communication",
         "node.group" => group,
         "node.link-group" => group,
+        // Ask for small quanta (about 5 ms) so the graph adds little delay on top of the DSP.
+        "node.latency" => NODE_LATENCY,
     };
     if let Some(input) = input { props.insert("target.object", input); }
     let stream = pw::stream::StreamRc::new(core.clone(), "omashu-voice-capture", props)?;
@@ -322,6 +326,8 @@ fn create_output(
         *pw::keys::NODE_DESCRIPTION => description,
         "node.group" => group,
         "node.link-group" => group,
+        // Ask for small quanta (about 5 ms) so the graph adds little delay on top of the DSP.
+        "node.latency" => NODE_LATENCY,
     };
     if virtual_source { props.insert(*pw::keys::MEDIA_CLASS, "Audio/Source"); }
     let stream = pw::stream::StreamRc::new(core.clone(), stream_name, props)?;
