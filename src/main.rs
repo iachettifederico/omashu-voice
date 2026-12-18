@@ -3,8 +3,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
 
-use omashu_voice::app::App;
+use omashu_voice::app::{App, Persistence};
 use omashu_voice::audio::{Config, Engine};
+use omashu_voice::config::{apply_startup_overrides, Store};
 use omashu_voice::dsp::VoiceChain;
 use omashu_voice::dsp::presets::Preset;
 use omashu_voice::params::{Meters, Params};
@@ -18,9 +19,9 @@ struct Args {
     /// PipeWire source `node.name` to capture [default: the system default source].
     #[arg(long)]
     input: Option<String>,
-    /// Voice at startup.
-    #[arg(long, value_enum, default_value_t = PresetArg::Clean)]
-    preset: PresetArg,
+    /// Voice at startup, overriding the saved voice.
+    #[arg(long, value_enum)]
+    preset: Option<PresetArg>,
     /// omashu_os palette.conf to theme the window from
     /// [default: $XDG_STATE_HOME/omashu_os/theme/current/palette.conf].
     #[arg(long)]
@@ -46,10 +47,15 @@ impl From<PresetArg> for Preset {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let params = Arc::new(Params::new(Preset::from(args.preset).settings()));
+    let store = Store::default_path().map(Store::new);
+    let (restored, custom_voices) = store.as_ref().map_or_else(
+        || (Default::default(), vec![]),
+        Store::load,
+    );
+    let state = apply_startup_overrides(restored, args.preset.map(Preset::from), args.input);
+    let params = Arc::new(Params::new(state.settings));
     let meters = Arc::new(Meters::default());
     let theme = args.palette.or_else(default_palette_path).map(ThemeWatcher::new);
-    let input = args.input;
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -66,13 +72,13 @@ fn main() -> Result<()> {
             let config = Config {
                 node_name: "omashu-voice".into(),
                 description: "Omashu Voice".into(),
-                input: input.clone(),
+                input: state.input.clone(),
                 sample_rate: SAMPLE_RATE,
             };
             let processor = Box::new(VoiceChain::new(SAMPLE_RATE as f32));
             let preview_processor = Box::new(VoiceChain::new(SAMPLE_RATE as f32));
             let engine = Engine::start(config, params.clone(), meters.clone(), processor, preview_processor, move || ctx.request_repaint());
-            Ok(Box::new(App::new(&cc.egui_ctx, engine, params, meters, input, theme)))
+            Ok(Box::new(App::new(&cc.egui_ctx, engine, params, meters, Persistence { state, custom_voices, store }, theme)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("GUI failed: {e}"))

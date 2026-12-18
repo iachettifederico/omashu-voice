@@ -125,12 +125,21 @@ Options (`cargo run --release -- --help`):
 | Option | Default | Meaning |
 |---|---|---|
 | `--input` | system default source | PipeWire source `node.name` to capture (see `wpctl status`, or pick it in the window) |
-| `--preset` | `clean` | Voice at startup: `clean`, `chipmunk`, or `vader` |
+| `--preset` | saved voice | Voice at startup: `clean`, `chipmunk`, or `vader`; overrides the saved voice for this run |
 | `--palette` | `$XDG_STATE_HOME/omashu_os/theme/current/palette.conf` | omashu_os palette used for the window theme |
+
+## Settings
+
+Omashu Voice saves settings in `$XDG_CONFIG_HOME/omashu-voice/settings.conf` (or
+`~/.config/omashu-voice/settings.conf` when `XDG_CONFIG_HOME` is unset). It remembers
+all sliders, Bypass, the selected voice, input device, and Monitor setting. Use **Save
+as…** to keep the current sliders as a named custom voice; named voices appear next to
+the built-ins and can be updated, renamed, or deleted. `--preset` and `--input` override
+restored values for that run without changing the saved file.
 
 ## Controls
 
-- **Voice:** pick a preset. Moving any slider afterwards turns it into a *Custom* voice.
+- **Voice:** pick a built-in or saved custom voice. Moving a built-in's sliders turns it into a *Custom* voice; changed saved voices offer **Update**.
 - **Pitch** (semitones) changes the note you speak; **Formants** (semitones) changes the
   apparent size of the speaker: up sounds smaller, down sounds bigger.
 - **Drive**, **Helmet**, **Robot**, **Low cut**, **High cut**, **Compress**, and **Gain** shape the tone. **Robot** flattens voiced intonation toward your running average pitch and adds a subtle mechanical buzz.

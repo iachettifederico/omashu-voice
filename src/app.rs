@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use egui::{RichText, Sense, Stroke, Vec2};
 
 use crate::audio::{Engine, SourceInfo, Status};
+use crate::config::{CustomVoice, SavedState, Store};
 use crate::dsp::presets::Preset;
 use crate::params::{Meters, Params, Settings};
 use crate::theme::{Palette, ThemeWatcher};
@@ -15,14 +16,28 @@ const THEME_POLL: Duration = Duration::from_secs(1);
 const METER_FALL_DB_PER_S: f32 = 30.0;
 /// Lowest level the meters show.
 const METER_FLOOR_DB: f32 = -60.0;
+const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
+
+pub struct Persistence {
+    pub state: SavedState,
+    pub custom_voices: Vec<CustomVoice>,
+    pub store: Option<Store>,
+}
 
 pub struct App {
     engine: Engine,
     params: Arc<Params>,
     meters: Arc<Meters>,
     settings: Settings,
-    /// The preset the settings came from; `None` once a slider changes them.
-    preset: Option<Preset>,
+    /// Built-in or custom voice the settings came from; `None` for unsaved custom sliders.
+    selected_voice: Option<String>,
+    custom_voices: Vec<CustomVoice>,
+    store: Option<Store>,
+    dirty_since: Option<Instant>,
+    save_as: Option<String>,
+    rename: Option<String>,
+    delete_confirm: bool,
+    voice_error: Option<String>,
     input: Option<String>,
     monitor: bool,
     record_down: bool,
@@ -39,19 +54,26 @@ impl App {
         engine: Engine,
         params: Arc<Params>,
         meters: Arc<Meters>,
-        input: Option<String>,
+        persistence: Persistence,
         theme: Option<ThemeWatcher>,
     ) -> Self {
         let settings = params.load();
-        let preset = Preset::ALL.into_iter().find(|preset| preset.settings() == settings);
+        let selected_voice = persistence.state.selected_voice.clone();
         let mut app = Self {
             engine,
             params,
             meters,
             settings,
-            preset,
-            input,
-            monitor: false,
+            selected_voice,
+            custom_voices: persistence.custom_voices,
+            store: persistence.store,
+            dirty_since: None,
+            save_as: None,
+            rename: None,
+            delete_confirm: false,
+            voice_error: None,
+            input: persistence.state.input,
+            monitor: persistence.state.monitor,
             record_down: false,
             input_meter: MeterBallistics::default(),
             output_meter: MeterBallistics::default(),
@@ -59,6 +81,7 @@ impl App {
             palette: Palette::default(),
             last_theme_poll: Instant::now(),
         };
+        app.engine.set_monitor(app.monitor);
         app.apply_theme(ctx, true);
         app
     }
@@ -73,11 +96,36 @@ impl App {
         ctx.set_visuals(self.palette.visuals());
     }
 
+    fn mark_dirty(&mut self) { self.dirty_since = Some(Instant::now()); }
+
+    fn saved_state(&self) -> SavedState {
+        SavedState { settings: self.settings, selected_voice: self.selected_voice.clone(), input: self.input.clone(), monitor: self.monitor }
+    }
+
+    fn save_now(&mut self) {
+        if let Some(store) = &self.store
+            && let Err(error) = store.save(&self.saved_state(), &self.custom_voices)
+        {
+            eprintln!("omashu-voice: could not save settings: {error}");
+        }
+        self.dirty_since = None;
+    }
+
     fn select_preset(&mut self, preset: Preset) {
         let bypass = self.settings.bypass;
         self.settings = Settings { bypass, ..preset.settings() };
-        self.preset = Some(preset);
+        self.selected_voice = Some(preset.label().to_owned());
         self.params.store(&self.settings);
+        self.mark_dirty();
+        if self.engine.preview().has_clip() { self.engine.replay(); }
+    }
+
+    fn select_custom_voice(&mut self, voice: &CustomVoice) {
+        let bypass = self.settings.bypass;
+        self.settings = Settings { bypass, ..voice.settings };
+        self.selected_voice = Some(voice.name.clone());
+        self.params.store(&self.settings);
+        self.mark_dirty();
         if self.engine.preview().has_clip() { self.engine.replay(); }
     }
 
@@ -123,7 +171,7 @@ impl App {
         ui.label(RichText::new("Voice").strong());
         ui.horizontal_wrapped(|ui| {
             for preset in Preset::ALL {
-                let selected = self.preset == Some(preset);
+                let selected = self.selected_voice.as_deref() == Some(preset.label());
                 let button = egui::Button::new(RichText::new(preset.label()).size(16.0))
                     .selected(selected)
                     .min_size(Vec2::new(120.0, 40.0));
@@ -131,10 +179,73 @@ impl App {
                     self.select_preset(preset);
                 }
             }
-            if self.preset.is_none() {
-                ui.label(RichText::new("Custom").italics());
+            for voice in self.custom_voices.clone() {
+                let selected = self.selected_voice.as_deref() == Some(voice.name.as_str());
+                if ui.add(egui::Button::new(RichText::new(&voice.name).size(16.0)).selected(selected).min_size(Vec2::new(120.0, 40.0))).clicked() {
+                    self.select_custom_voice(&voice);
+                }
+            }
+            if self.selected_voice.is_none() { ui.label(RichText::new("Custom").italics()); }
+        });
+        self.voice_management(ui);
+    }
+
+    fn voice_management(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("Save as…").clicked() { self.save_as = Some(String::new()); self.voice_error = None; }
+            let selected_custom = self.selected_voice.as_ref().and_then(|name| self.custom_voices.iter().find(|voice| voice.name == *name));
+            if let Some(voice) = selected_custom {
+                let name = voice.name.clone();
+                if voice.settings != self.settings && ui.button("Update").clicked() {
+                    if let Some(voice) = self.custom_voices.iter_mut().find(|voice| voice.name == name) { voice.settings = self.settings; }
+                    self.mark_dirty();
+                }
+                if ui.button("Rename").clicked() { self.rename = Some(name); self.voice_error = None; }
+                if ui.button("Delete").clicked() { self.delete_confirm = true; }
             }
         });
+        if let Some(mut name) = self.save_as.take() {
+            let mut save = false;
+            let mut cancel = false;
+            ui.horizontal(|ui| {
+                ui.label("Voice name");
+                ui.text_edit_singleline(&mut name);
+                save = ui.button("Save").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+            if save {
+                let result = self.store.as_ref().map_or_else(|| Err("Settings storage is unavailable".into()), |store| store.add_voice(&mut self.custom_voices, &name, self.settings));
+                match result { Ok(()) => { self.selected_voice = self.custom_voices.last().map(|voice| voice.name.clone()); self.mark_dirty(); }, Err(error) => { self.voice_error = Some(error); self.save_as = Some(name); } }
+            } else if !cancel { self.save_as = Some(name); } else { self.voice_error = None; }
+        }
+        if let Some(mut new_name) = self.rename.take() {
+            let mut save = false;
+            let mut cancel = false;
+            ui.horizontal(|ui| {
+                ui.label("New name");
+                ui.text_edit_singleline(&mut new_name);
+                save = ui.button("Save rename").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+            if save {
+                let original = self.selected_voice.clone().unwrap_or_default();
+                let result = self.store.as_ref().map_or_else(|| Err("Settings storage is unavailable".into()), |store| store.rename_voice(&mut self.custom_voices, &original, &new_name));
+                match result { Ok(()) => { self.selected_voice = Some(new_name.trim().to_owned()); self.mark_dirty(); }, Err(error) => { self.voice_error = Some(error); self.rename = Some(new_name); } }
+            } else if !cancel { self.rename = Some(new_name); } else { self.voice_error = None; }
+        }
+        if self.delete_confirm {
+            ui.horizontal(|ui| {
+                ui.label("Delete this voice?");
+                if ui.button("Delete").clicked() {
+                    if let Some(name) = self.selected_voice.clone()
+                        && let Some(store) = &self.store
+                    { store.delete_voice(&mut self.custom_voices, &name); }
+                    self.selected_voice = None; self.delete_confirm = false; self.mark_dirty();
+                }
+                if ui.button("Cancel").clicked() { self.delete_confirm = false; }
+            });
+        }
+        if let Some(error) = &self.voice_error { ui.colored_label(self.palette.urgent, error); }
     }
 
     fn sliders(&mut self, ui: &mut egui::Ui) {
@@ -154,9 +265,10 @@ impl App {
         });
         if self.settings != before {
             if self.settings.bypass == before.bypass {
-                self.preset = None;
+                self.selected_voice = None;
             }
             self.params.store(&self.settings);
+            self.mark_dirty();
         }
     }
 
@@ -179,15 +291,18 @@ impl App {
         if choice != self.input {
             self.input = choice.clone();
             self.engine.select_input(choice);
+            self.mark_dirty();
         }
         ui.horizontal(|ui| {
             let mut bypass = self.settings.bypass;
             if ui.toggle_value(&mut bypass, "Bypass").changed() {
                 self.settings.bypass = bypass;
                 self.params.store(&self.settings);
+                self.mark_dirty();
             }
             if ui.toggle_value(&mut self.monitor, "Monitor").changed() {
                 self.engine.set_monitor(self.monitor);
+                self.mark_dirty();
             }
             if self.monitor {
                 ui.small("Use headphones to avoid feedback.");
@@ -238,6 +353,7 @@ impl eframe::App for App {
         }
         // Meters animate while audio runs; the engine also requests repaints on changes.
         ctx.request_repaint_after(Duration::from_millis(33));
+        if self.dirty_since.is_some_and(|when| when.elapsed() >= SAVE_DEBOUNCE) { self.save_now(); }
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("Omashu Voice");
             ui.add_space(8.0);
@@ -255,6 +371,12 @@ impl eframe::App for App {
             ui.separator();
             self.footer(ui);
         });
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if self.dirty_since.is_some() { self.save_now(); }
     }
 }
 
