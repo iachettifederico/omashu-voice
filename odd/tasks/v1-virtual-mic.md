@@ -26,8 +26,8 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 - T3 [S2.1, S2.2, S2.6, S2.7] PipeWire engine: capture stream, virtual source, monitor, source listing, meters. Route: worker (partial x2) + inline fix. Commit: 48e602a, 2c8866e, af0a23a
 - T4 [S2.6] GUI. Route: inline. Commit: 48e602a
 - T5 [S3] Flake package, NixOS module, README install recipe, CI. Route: inline. Commit: 48e602a
-- T6 [S1-S3] Verify end to end: virtual source visible, audio flows with effects, nix build and flake check. Route: inline. Commit: -
-- T7 [S5, S2.7] Sound check: RT-owned clip recorder/player with a second processor, preview output, GUI hold-to-record, replay, preset-click replay. Route: worker. Commit: -
+- T6 [S1-S3] Verify end to end: virtual source visible, audio flows with effects, nix build and flake check. Route: inline. Commit: af0a23a
+- T7 [S5, S2.7] Sound check: RT-owned clip recorder/player with a second processor, preview output, GUI hold-to-record, replay, preset-click replay. Route: worker. Commit: 4402c04
 
 ## Log
 
@@ -39,3 +39,4 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 - L6 (evidence): 26 tests green (YIN, PSOLA pitch +7/-4/+12 st within 2%, formant centroid, identity/bypass, block-size independence, safety, effects, presets, glide, zero allocations in set+process), clippy clean, `nix flake check` passes. Vader real-time factor 0.096 (release). Hardware test: node published, pw-record gets audio, switching input to a named source and back to default keeps the node, node removed on drop. Live GUI with `--preset vader`: valid F32 mono audio from omashu-voice; with `node.latency = 256/48000` the graph runs at quantum 256 (was 2048). Pending: a human listens to Chipmunk/Vader and checks the window.
 - L7 (user): "I'd like to be able how the output sounds like. I'm not sure about the UX for that". Options offered: Sound check (recommended), Live monitor only, Both with A/B compare. User chose "Sound check (recommended)".
 - L8 (evidence): `nix build .#default` exit 0 in 6m11s (checkPhase runs the tests); `result/bin/omashu-voice --help` prints the usage with --input/--preset/--palette; `result/share/applications/omashu-voice.desktop` installed.
+- L9 (evidence): sound check worker: preview ClipPlayer/PreviewControl unit tests, reset equivalence and reset+process zero-allocation tests green; hardware test green; clippy clean. Parent: 30 tests pass, release GUI starts inside `nix develop` (the worker's launch outside the dev shell lacked Wayland libraries). Preview audio only reaches the monitor ring; the virtual mic gets the live chain output first. Pending: the user tries it by ear.
