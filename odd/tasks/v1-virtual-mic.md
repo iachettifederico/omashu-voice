@@ -32,7 +32,7 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 - T6 [S1-S3] Verify end to end: virtual source visible, audio flows with effects, nix build and flake check. Route: inline. Commit: af0a23a
 - T7 [S5, S2.7] Sound check: RT-owned clip recorder/player with a second processor, preview output, GUI hold-to-record, replay, preset-click replay. Route: worker. Commit: 4402c04
 - T8 [S5.1, S2.7] Unbounded sound check recording: RT <-> non-RT rings, clip stored by a feeder thread, 30 min cap, GUI shows elapsed time. Route: worker. Commit: 199fd54
-- T9 [S6, S2.7] Robot control (monotone + ring mod), deeper and more robotic Vader, GUI slider. Route: worker. Commit: -
+- T9 [S6, S2.7] Robot control (monotone + ring mod), deeper and more robotic Vader, GUI slider. Route: worker. Commit: 35d73a6
 - T10 [S7] Settings persistence and named custom voices (save as, rename, delete). Route: worker after T9 (shares src/app.rs, src/params.rs). Commit: -
 
 ## Log
@@ -53,3 +53,4 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 - L14 (user): "that's better. Darth Vader is not sounding as well as I'd like it to". Asked what is off; answer: selected "Not deep enough" and wrote "it needs to sound a bit more robotic, right now I think it just changes pitch".
 - L15 (evidence): race and monitor fixes: 35 tests green, the restart regressions pass 5 stress runs, clippy clean (199fd54).
 - L16 (user): "and we need to be able to save settings". Options offered: Both (recommended), Remember last state only, Named voices only. User chose "Both (recommended)".
+- L17 (evidence): T9: 39 tests green incl. robot monotone spread, ring-mod sidebands, robot 0 bit-identical, override precedence; Vader RTF 0.091; clippy clean (35d73a6). Pending: user listens.
