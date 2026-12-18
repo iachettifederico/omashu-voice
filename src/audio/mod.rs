@@ -2,7 +2,7 @@
 //! "Omashu Voice" virtual microphone (plus an optional headphone monitor).
 
 pub mod preview;
-pub use preview::{ClipPlayer, PreviewControl};
+pub use preview::{ClipPlayer, PreviewControl, PreviewFeeder};
 
 use std::{
     cell::{RefCell, UnsafeCell},
@@ -28,9 +28,23 @@ const MAX_QUANTUM: usize = 8_192;
 /// Requested graph quantum: 256 samples at 48 kHz.
 const NODE_LATENCY: &str = "256/48000";
 const RING_CAPACITY: usize = MAX_QUANTUM * 2;
-const PREVIEW_SECONDS: usize = 10;
-/// Covers VoiceChain's 30 ms latency and a short release tail.
-const PREVIEW_TAIL: usize = SAMPLE_RATE as usize / 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MonitorAudio {
+    Live,
+    Preview,
+}
+
+/// The virtual microphone always receives the live processed audio. Preview playback takes
+/// monitor priority; otherwise live monitoring routes the live processed audio.
+fn monitor_route(was_playing: bool, is_playing: bool, live_monitor: bool) -> (bool, Option<MonitorAudio>) {
+    let monitor = if was_playing || is_playing {
+        Some(MonitorAudio::Preview)
+    } else {
+        live_monitor.then_some(MonitorAudio::Live)
+    };
+    (true, monitor)
+}
 
 /// The real-time processor supplied by the DSP layer.
 ///
@@ -84,6 +98,7 @@ pub struct Engine {
     status: Arc<Mutex<Status>>,
     sources: Arc<Mutex<BTreeMap<u32, SourceInfo>>>,
     preview: PreviewControl,
+    preview_feeder: Option<PreviewFeeder>,
     live_monitor: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -100,7 +115,8 @@ impl Engine {
         on_update: impl Fn() + Send + 'static,
     ) -> Self {
         let (commands, receiver) = pw::channel::channel();
-        let preview = PreviewControl::new(SAMPLE_RATE as usize * PREVIEW_SECONDS, SAMPLE_RATE);
+        let preview = PreviewControl::new(SAMPLE_RATE);
+        let preview_feeder = PreviewFeeder::start(preview.clone());
         let live_monitor = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(Status::Starting));
         let sources = Arc::new(Mutex::new(BTreeMap::new()));
@@ -123,7 +139,7 @@ impl Engine {
                 Box::new(on_update),
             );
         });
-        Self { commands, status, sources, preview, live_monitor, thread: Some(thread) }
+        Self { commands, status, sources, preview, preview_feeder: Some(preview_feeder), live_monitor, thread: Some(thread) }
     }
 
     pub fn status(&self) -> Status {
@@ -171,6 +187,8 @@ impl Drop for Engine {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        // Join after PipeWire stops calling the RT side of the preview.
+        self.preview_feeder.take();
     }
 }
 
@@ -217,7 +235,7 @@ fn run_engine(
         )?;
         let capture = Rc::new(RefCell::new(Some(create_capture(
             &core, config.input.clone(), &group, Arc::clone(&params), Arc::clone(&meters),
-            processor, ClipPlayer::new(preview_processor, preview_control, MAX_QUANTUM, PREVIEW_TAIL),
+            processor, ClipPlayer::new(preview_processor, preview_control),
             live_monitor, Arc::clone(&virtual_ring), Arc::clone(&monitor_ring),
         )?)));
         let monitor: Rc<RefCell<Option<OutputStream>>> = Rc::new(RefCell::new(None));
@@ -332,9 +350,17 @@ fn create_capture(
         data.meters.pitch_hz.store(data.processor.pitch_hz().unwrap_or(0.0));
         data.virtual_ring.push_slice(&processed[..count]);
         let was_playing = data.preview.is_playing();
-        data.preview.process(&settings, input, &mut processed[..count]);
-        if was_playing || data.preview.is_playing() || data.live_monitor.load(Ordering::Acquire) {
-            data.monitor_ring.push_slice(&processed[..count]);
+        let mut preview_output = [0.0_f32; MAX_QUANTUM];
+        data.preview.process(&settings, input, &mut preview_output[..count]);
+        let (_, monitor_audio) = monitor_route(
+            was_playing,
+            data.preview.is_playing(),
+            data.live_monitor.load(Ordering::Acquire),
+        );
+        match monitor_audio {
+            Some(MonitorAudio::Live) => data.monitor_ring.push_slice(&processed[..count]),
+            Some(MonitorAudio::Preview) => data.monitor_ring.push_slice(&preview_output[..count]),
+            None => {},
         }
     }).register()?;
     let mut format = audio_format();
@@ -511,5 +537,13 @@ mod tests {
         assert_eq!(source_from_properties(Some("Audio/Source/Virtual"), Some("omashu-voice"), Some("Omashu Voice"), "omashu-voice"), None);
         assert_eq!(source_from_properties(Some("Audio/Source"), Some("Yeti Nano"), None, "omashu-voice"), Some(SourceInfo { name: "Yeti Nano".into(), description: "Yeti Nano".into() }));
         assert_eq!(source_from_properties(Some("Audio/Sink"), Some("sink"), None, "omashu-voice"), None);
+    }
+
+    #[test]
+    fn monitor_routes_live_audio_except_during_preview_playback() {
+        assert_eq!(monitor_route(false, false, false), (true, None));
+        assert_eq!(monitor_route(false, false, true), (true, Some(MonitorAudio::Live)));
+        assert_eq!(monitor_route(true, true, true), (true, Some(MonitorAudio::Preview)));
+        assert_eq!(monitor_route(true, false, false), (true, Some(MonitorAudio::Preview)));
     }
 }

@@ -88,11 +88,21 @@ impl App {
         let playing = preview.is_playing();
         ui.horizontal(|ui| {
             let label = if recording { "Recording…" } else { "Hold to record" };
-            let response = ui.add(egui::Button::new(label).min_size(Vec2::new(120.0, 32.0)));
-            let down = response.is_pointer_button_down_on();
-            if down && !self.record_down { self.engine.start_recording(); }
-            if !down && self.record_down { self.engine.stop_recording(); }
-            self.record_down = down;
+            // Sensing drags keeps a long press from turning into a cancelled click.
+            let button = egui::Button::new(label).min_size(Vec2::new(120.0, 32.0)).sense(Sense::click_and_drag());
+            let response = ui.add(button);
+            let primary_down = ui.input(|input| input.pointer.primary_down());
+            match hold_transition(self.record_down, response.is_pointer_button_down_on(), primary_down) {
+                Some(Hold::Start) => {
+                    self.record_down = true;
+                    self.engine.start_recording();
+                }
+                Some(Hold::Stop) => {
+                    self.record_down = false;
+                    self.engine.stop_recording();
+                }
+                None => {}
+            }
             if ui.add_enabled(preview.has_clip(), egui::Button::new("Replay")).clicked() { self.engine.replay(); }
             if ui.add_enabled(recording || playing, egui::Button::new("Stop")).clicked() {
                 self.record_down = false;
@@ -100,13 +110,13 @@ impl App {
             }
         });
         if recording {
-            ui.label(format!("Recording… {:.1} s", preview.recorded_seconds()));
-            ui.add(egui::ProgressBar::new((preview.recorded_seconds() / preview.capacity_seconds()).clamp(0.0, 1.0)).text("Up to 10 s"));
+            ui.label(format!("Recording… {}", duration_label(preview.recorded_seconds())));
+            ui.small(format!("Recording stops and plays automatically at {}.", duration_label(preview.maximum_seconds())));
         } else if playing {
             ui.label("Playing…");
             ui.add(egui::ProgressBar::new(preview.progress()));
         }
-        ui.small("Hold to record a phrase, release to hear it with the current voice. Pick another voice to hear the same clip again.");
+        ui.small("Hold to record, release to hear it with the current voice. Pick another voice to hear the same clip again.");
     }
 
     fn presets(&mut self, ui: &mut egui::Ui) {
@@ -247,6 +257,27 @@ impl eframe::App for App {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    Start,
+    Stop,
+}
+
+/// Hold-to-record: start when a press begins on the button, stop when the primary button is
+/// released anywhere. Long presses and leaving the button while held keep recording.
+pub fn hold_transition(holding: bool, pressed_on_button: bool, primary_down: bool) -> Option<Hold> {
+    match (holding, pressed_on_button, primary_down) {
+        (false, true, true) => Some(Hold::Start),
+        (true, _, false) => Some(Hold::Stop),
+        _ => None,
+    }
+}
+
+fn duration_label(seconds: f32) -> String {
+    let seconds = seconds.floor().max(0.0) as u64;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
 fn row(ui: &mut egui::Ui, label: &str, slider: egui::Slider<'_>) {
     ui.label(label);
     ui.add(slider);
@@ -366,5 +397,25 @@ mod tests {
         assert_eq!(source_label(&sources, None), "System default");
         assert_eq!(source_label(&sources, Some("alsa_input.yeti")), "Yeti Nano");
         assert_eq!(source_label(&sources, Some("gone")), "gone (unavailable)");
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    #[test]
+    fn recording_starts_on_press_and_stops_only_on_release() {
+        // Press on the button starts.
+        assert_eq!(hold_transition(false, true, true), Some(Hold::Start));
+        // Held longer than a click (egui then reports a drag): still recording.
+        assert_eq!(hold_transition(true, false, true), None);
+        // Pointer dragged off the button while held: still recording.
+        assert_eq!(hold_transition(true, false, true), None);
+        // Released anywhere: stop.
+        assert_eq!(hold_transition(true, false, false), Some(Hold::Stop));
+        // Mouse held elsewhere then moved over the button: no start.
+        assert_eq!(hold_transition(false, false, true), None);
+        assert_eq!(hold_transition(false, false, false), None);
     }
 }
