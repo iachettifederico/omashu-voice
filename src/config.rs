@@ -3,6 +3,7 @@
 //! The format deliberately stays a small, human-editable `key=value` file so it needs no
 //! serialization dependency. Invalid entries are ignored rather than preventing startup.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,8 @@ pub struct SavedState {
     /// PipeWire `node.name`; `None` follows the system default.
     pub input: Option<String>,
     pub monitor: bool,
+    /// Voice selections remembered by PipeWire `application.name`.
+    pub app_voices: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -117,46 +120,67 @@ fn builtin_label(name: &str) -> Option<&'static str> {
     Preset::ALL.into_iter().map(Preset::label).find(|label| label.eq_ignore_ascii_case(name))
 }
 
+enum Section {
+    Voice(String, Settings),
+    App { name: String, voice: Option<String>, malformed: bool },
+}
+
 fn parse(text: &str) -> (SavedState, Vec<CustomVoice>) {
     let mut state = SavedState::default();
     let mut voices = Vec::new();
-    let mut section: Option<(String, Settings)> = None;
+    let mut app_choices = Vec::new();
+    let mut section = None;
     let mut malformed = false;
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') { continue; }
-        if let Some(name) = line.strip_prefix("[voice ").and_then(|rest| rest.strip_suffix(']')) {
-            finish_section(&mut section, &mut voices);
-            let name = name.trim();
-            if !name.is_empty() { section = Some((name.to_owned(), Settings::default())); }
+        if line.starts_with('[') && line.ends_with(']') {
+            finish_section(&mut section, &mut voices, &mut app_choices);
+            if let Some(name) = line.strip_prefix("[voice ").and_then(|rest| rest.strip_suffix(']')).map(str::trim).filter(|name| !name.is_empty()) {
+                section = Some(Section::Voice(name.to_owned(), Settings::default()));
+            } else if let Some(name) = line.strip_prefix("[app ").and_then(|rest| rest.strip_suffix(']')).map(str::trim).filter(|name| !name.is_empty()) {
+                section = Some(Section::App { name: name.to_owned(), voice: None, malformed: false });
+            }
             continue;
         }
         let Some((key, value)) = line.split_once('=') else { malformed = true; continue; };
         let (key, value) = (key.trim(), value.trim());
-        if let Some((_, settings)) = section.as_mut() {
-            set_setting(settings, key, value);
-        } else {
-            match key {
+        match section.as_mut() {
+            Some(Section::Voice(_, settings)) => set_setting(settings, key, value),
+            Some(Section::App { voice, malformed, .. }) => {
+                if key == "voice" && voice.is_none() { *voice = nonempty(value); } else { *malformed = true; }
+            }
+            None => match key {
                 "selected_voice" => state.selected_voice = nonempty(value),
                 "input" => state.input = nonempty(value),
                 "monitor" => if let Some(value) = bool_value(value) { state.monitor = value; },
                 _ => set_setting(&mut state.settings, key, value),
-            }
+            },
         }
     }
-    finish_section(&mut section, &mut voices);
+    finish_section(&mut section, &mut voices, &mut app_choices);
     if malformed { eprintln!("omashu-voice: ignored malformed settings entries"); }
     if let Some(name) = state.selected_voice.as_deref()
         && builtin_label(name).is_none() && !voices.iter().any(|voice| voice.name == name) {
         state.selected_voice = None;
     }
+    for (app, voice) in app_choices {
+        if builtin_label(&voice).is_some() || voices.iter().any(|custom| custom.name == voice) {
+            state.app_voices.insert(app, voice);
+        }
+    }
     (state, voices)
 }
 
-fn finish_section(section: &mut Option<(String, Settings)>, voices: &mut Vec<CustomVoice>) {
-    let Some((name, settings)) = section.take() else { return; };
-    let valid = Store::new(PathBuf::new()).validate_name(&name, voices, None);
-    if let Ok(name) = valid { voices.push(CustomVoice { name, settings }); }
+fn finish_section(section: &mut Option<Section>, voices: &mut Vec<CustomVoice>, app_choices: &mut Vec<(String, String)>) {
+    match section.take() {
+        Some(Section::Voice(name, settings)) => {
+            let valid = Store::new(PathBuf::new()).validate_name(&name, voices, None);
+            if let Ok(name) = valid { voices.push(CustomVoice { name, settings }); }
+        }
+        Some(Section::App { name, voice: Some(voice), malformed: false }) => app_choices.push((name, voice)),
+        Some(Section::App { .. }) | None => {},
+    }
 }
 
 fn nonempty(value: &str) -> Option<String> {
@@ -192,6 +216,9 @@ fn serialize(state: &SavedState, voices: &[CustomVoice]) -> String {
     for voice in voices {
         text.push_str(&format!("\n[voice {}]\n", voice.name));
         write_settings(&mut text, &voice.settings);
+    }
+    for (app, voice) in &state.app_voices {
+        text.push_str(&format!("\n[app {app}]\nvoice={voice}\n"));
     }
     text
 }

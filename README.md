@@ -161,6 +161,18 @@ as…** to keep the current sliders as a named custom voice; named voices appear
 the built-ins and can be updated, renamed, or deleted. `--preset` and `--input` override
 restored values for that run without changing the saved file.
 
+## Apps
+
+The **Apps** panel lists applications that are currently capturing your microphone. Pick
+**Real mic (no effect)** or a built-in/saved custom voice for each app. Omashu Voice routes
+that app's capture stream itself, so the app does not need to select the Omashu Voice device.
+
+Choices are remembered by application name in `settings.conf` and applied when that app next
+opens its microphone. The panel keeps inactive choices under **Remembered apps**, where they can
+be forgotten. Routes return to the real microphone when you choose Real mic or quit Omashu Voice.
+Each active per-app voice has its own effect chain; Darth Vader costs roughly 9% of one CPU core
+per active voice.
+
 ## Controls
 
 - **Voice:** pick a built-in or saved custom voice. Moving a built-in's sliders turns it into a *Custom* voice; changed saved voices offer **Update**.

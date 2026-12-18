@@ -1,4 +1,5 @@
 pub mod app;
+pub mod apps;
 pub mod audio;
 pub mod config;
 pub mod dsp;

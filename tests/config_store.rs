@@ -1,4 +1,5 @@
 use std::fs;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use omashu_voice::config::{apply_startup_overrides, CustomVoice, SavedState, Store};
@@ -35,6 +36,7 @@ fn store_round_trips_every_saved_field_and_custom_voices() {
         selected_voice: Some("My Vader".into()),
         input: Some("alsa_input.yeti".into()),
         monitor: true,
+        app_voices: BTreeMap::new(),
     };
     let voices = vec![
         CustomVoice { name: "My Vader".into(), settings: detailed_settings() },
@@ -87,8 +89,37 @@ fn names_are_validated_and_mutations_preserve_the_store() {
 }
 
 #[test]
+fn app_choices_round_trip_names_with_spaces_and_brackets() {
+    let dir = temp_dir("app-choices");
+    let store = Store::new(dir.join("settings.conf"));
+    let state = SavedState {
+        app_voices: BTreeMap::from([
+            ("Firefox [work profile]".into(), "Darth Vader".into()),
+            ("My App".into(), "Bright".into()),
+        ]),
+        ..SavedState::default()
+    };
+    let voices = vec![CustomVoice { name: "Bright".into(), settings: Settings::default() }];
+    store.save(&state, &voices).unwrap();
+    assert_eq!(store.load(), (state, voices));
+}
+
+#[test]
+fn corrupt_app_sections_are_ignored_and_forgetting_removes_only_that_app() {
+    let dir = temp_dir("app-corrupt");
+    let store = Store::new(dir.join("settings.conf"));
+    fs::write(store.path(), "[app Valid App]\nvoice=Clean\n[app Missing Voice]\nignored=true\n[app Unknown Voice]\nvoice=Gone\n[app Other]\nvoice=Chipmunk\n").unwrap();
+    let (mut state, voices) = store.load();
+    assert!(voices.is_empty());
+    assert_eq!(state.app_voices, BTreeMap::from([("Valid App".into(), "Clean".into()), ("Other".into(), "Chipmunk".into())]));
+    state.app_voices.remove("Valid App");
+    store.save(&state, &voices).unwrap();
+    assert_eq!(store.load().0.app_voices, BTreeMap::from([("Other".into(), "Chipmunk".into())]));
+}
+
+#[test]
 fn explicit_cli_values_override_restored_startup_values() {
-    let restored = SavedState { settings: detailed_settings(), selected_voice: Some("My Vader".into()), input: Some("saved-input".into()), monitor: true };
+    let restored = SavedState { settings: detailed_settings(), selected_voice: Some("My Vader".into()), input: Some("saved-input".into()), monitor: true, app_voices: BTreeMap::new() };
     let effective = apply_startup_overrides(restored.clone(), Some(Preset::Chipmunk), Some("cli-input".into()));
     assert_eq!(effective.settings, Preset::Chipmunk.settings());
     assert_eq!(effective.selected_voice.as_deref(), Some("Chipmunk"));
