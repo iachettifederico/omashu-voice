@@ -20,7 +20,7 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 
 ## Tasks
 
-- T1 [S2, S3] Scaffold: git, Cargo project, flake devShell (pipewire, libclang), DSP interface, theme module from omashu-camera. Route: inline. Commit: -
+- T1 [S2, S3] Scaffold: git, Cargo project, flake devShell (pipewire, libclang), DSP interface, theme module from omashu-camera. Route: inline. Commit: 190cd9a
 - T2 [S2.3-S2.5, S2.7] DSP: YIN, PSOLA shifter, effects, presets, chain, no-allocation test. Route: worker. Commit: -
 - T3 [S2.1, S2.2, S2.6, S2.7] PipeWire engine: capture stream, virtual source, monitor, source listing, meters. Route: worker. Commit: -
 - T4 [S2.6] GUI. Route: inline. Commit: -
