@@ -133,7 +133,7 @@ Options (`cargo run --release -- --help`):
 - **Voice:** pick a preset. Moving any slider afterwards turns it into a *Custom* voice.
 - **Pitch** (semitones) changes the note you speak; **Formants** (semitones) changes the
   apparent size of the speaker: up sounds smaller, down sounds bigger.
-- **Drive**, **Helmet**, **Low cut**, **High cut**, **Compress**, and **Gain** shape the tone.
+- **Drive**, **Helmet**, **Robot**, **Low cut**, **High cut**, **Compress**, and **Gain** shape the tone. **Robot** flattens voiced intonation toward your running average pitch and adds a subtle mechanical buzz.
 - **Input** chooses the captured source; **System default** follows the default source.
 - **Bypass** passes your voice through untouched with the same delay.
 - **Sound check:** hold **Record** to capture as much as you need, then release to hear the clip through the current voice. Recording is capped at 30 minutes for memory safety and automatically starts playback at the cap. Choose another preset or use **Replay** to compare that same phrase; **Stop** ends recording or playback.
@@ -145,7 +145,7 @@ Options (`cargo run --release -- --help`):
 ```text
 mic ──► capture stream ──► VoiceChain ──► ring ──► "Omashu Voice" (Audio/Source)
                             │                 └──► monitor stream (optional)
-              YIN pitch ─► PSOLA pitch/formant ─► filters ─► drive ─► helmet ─► compressor ─► gain
+              YIN pitch ─► PSOLA pitch/formant ─► filters ─► drive ─► helmet ─► robot ─► compressor ─► gain
 ```
 
 All streams share one PipeWire node group so they run on the same clock. The audio

@@ -36,6 +36,8 @@ pub struct Settings {
     pub drive: f32,
     /// Metallic "helmet" resonance mix, 0..=1.
     pub helmet: f32,
+    /// Monotone pitch flattening and mechanical ring modulation, 0..=1.
+    pub robot: f32,
     /// High-pass cutoff in Hz, 20..=500.
     pub low_cut_hz: f32,
     /// Low-pass cutoff in Hz, 2000..=20000.
@@ -54,6 +56,7 @@ impl Default for Settings {
             formant_semitones: 0.0,
             drive: 0.0,
             helmet: 0.0,
+            robot: 0.0,
             low_cut_hz: 20.0,
             high_cut_hz: 20000.0,
             compress: 0.0,
@@ -70,6 +73,7 @@ pub struct Params {
     formant_semitones: AtomicF32,
     drive: AtomicF32,
     helmet: AtomicF32,
+    robot: AtomicF32,
     low_cut_hz: AtomicF32,
     high_cut_hz: AtomicF32,
     compress: AtomicF32,
@@ -89,6 +93,7 @@ impl Params {
         self.formant_semitones.store(s.formant_semitones);
         self.drive.store(s.drive);
         self.helmet.store(s.helmet);
+        self.robot.store(s.robot);
         self.low_cut_hz.store(s.low_cut_hz);
         self.high_cut_hz.store(s.high_cut_hz);
         self.compress.store(s.compress);
@@ -102,6 +107,7 @@ impl Params {
             formant_semitones: self.formant_semitones.load(),
             drive: self.drive.load(),
             helmet: self.helmet.load(),
+            robot: self.robot.load(),
             low_cut_hz: self.low_cut_hz.load(),
             high_cut_hz: self.high_cut_hz.load(),
             compress: self.compress.load(),
@@ -133,6 +139,7 @@ mod tests {
             formant_semitones: 3.0,
             drive: 0.25,
             helmet: 0.5,
+            robot: 0.75,
             low_cut_hz: 90.0,
             high_cut_hz: 6000.0,
             compress: 0.7,

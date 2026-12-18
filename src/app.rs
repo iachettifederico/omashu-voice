@@ -146,6 +146,7 @@ impl App {
             row(ui, "Formants", egui::Slider::new(&mut s.formant_semitones, -12.0..=12.0).step_by(0.5).suffix(" st"));
             row(ui, "Drive", egui::Slider::new(&mut s.drive, 0.0..=1.0));
             row(ui, "Helmet", egui::Slider::new(&mut s.helmet, 0.0..=1.0));
+            row(ui, "Robot", egui::Slider::new(&mut s.robot, 0.0..=1.0));
             row(ui, "Low cut", egui::Slider::new(&mut s.low_cut_hz, 20.0..=500.0).logarithmic(true).suffix(" Hz"));
             row(ui, "High cut", egui::Slider::new(&mut s.high_cut_hz, 2000.0..=20000.0).logarithmic(true).suffix(" Hz"));
             row(ui, "Compress", egui::Slider::new(&mut s.compress, 0.0..=1.0));

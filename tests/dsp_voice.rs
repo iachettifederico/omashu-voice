@@ -16,6 +16,19 @@ fn saw(hz: f32, amplitude: f32, frames: usize) -> Vec<f32> {
     (0..frames).map(|n| amplitude * (2.0 * (n as f32 * hz / RATE).fract() - 1.0)).collect()
 }
 
+fn gliding_saw(low_hz: f32, high_hz: f32, amplitude: f32, frames: usize) -> Vec<f32> {
+    let mut phase = 0.0;
+    (0..frames)
+        .map(|n| {
+            // A 3 Hz glide repeatedly spans the requested 160–240 Hz range. The running
+            // average can reject this natural, fast intonation after its initial warm-up.
+            let hz = (low_hz + high_hz) * 0.5 + (high_hz - low_hz) * 0.5 * (TAU * 3.0 * n as f32 / RATE).sin();
+            phase = (phase + hz / RATE).fract();
+            amplitude * (2.0 * phase - 1.0)
+        })
+        .collect()
+}
+
 fn white_noise(frames: usize) -> Vec<f32> {
     let mut seed = 0x1234_5678_u32;
     (0..frames)
@@ -58,6 +71,18 @@ fn steady<'a>(chain: &VoiceChain, output: &'a [f32]) -> &'a [f32] {
 fn normalized_correlation(a: &[f32], b: &[f32]) -> f32 {
     let dot = a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
     dot / (rms(a) * rms(b) * a.len() as f32)
+}
+
+fn standard_deviation(values: &[f32]) -> f32 {
+    let mean = values.iter().sum::<f32>() / values.len() as f32;
+    (values.iter().map(|value| (value - mean).powi(2)).sum::<f32>() / values.len() as f32).sqrt()
+}
+
+fn goertzel_energy(samples: &[f32], hz: f32) -> f32 {
+    let omega = TAU * hz / RATE;
+    let coeff = 2.0 * omega.cos();
+    let (q1, q2) = samples.iter().fold((0.0, 0.0), |(q1, q2), sample| (sample + coeff * q1 - q2, q1));
+    q1 * q1 + q2 * q2 - coeff * q1 * q2
 }
 
 fn spectral_centroid(samples: &[f32]) -> f32 {
@@ -172,8 +197,62 @@ fn effects_have_audible_measurable_results() {
 }
 
 #[test]
+fn robot_flattens_a_pitch_glide_without_changing_robot_zero() {
+    let input = gliding_saw(160.0, 240.0, 0.4, RATE as usize * 3);
+    let (_, ordinary) = render(Settings { robot: 0.0, ..Settings::default() }, &input, 256);
+    let (_, monotone) = render(Settings { robot: 1.0, ..Settings::default() }, &input, 256);
+    let yin = Yin::new(RATE);
+    let start = RATE as usize + yin.frame_len();
+    let pitches = |samples: &[f32]| {
+        samples[start..]
+            .chunks_exact(yin.frame_len())
+            .filter_map(|window| Yin::new(RATE).detect(window))
+            .collect::<Vec<_>>()
+    };
+    let input_spread = standard_deviation(&pitches(&input));
+    let ordinary_spread = standard_deviation(&pitches(&ordinary));
+    let monotone_spread = standard_deviation(&pitches(&monotone));
+    assert!(monotone_spread < input_spread * 0.5, "robot spread {monotone_spread}, input {input_spread}");
+    assert!((ordinary_spread / input_spread - 1.0).abs() < 0.15, "robot 0 changed glide spread: {ordinary_spread} vs {input_spread}");
+}
+
+#[test]
+fn robot_zero_bypasses_the_new_stage_bit_for_bit() {
+    let input = saw(150.0, 0.3, RATE as usize * SECONDS);
+    let base = Settings { robot: 0.0, ..Preset::Vader.settings() };
+    // A negative control is clamped to the same explicit bypass depth; neither monotone
+    // nor ring modulation may perturb the legacy Vader path when the effective depth is zero.
+    let bypassed = Settings { robot: -1.0, ..base };
+    assert_eq!(render(base, &input, 256).1, render(bypassed, &input, 256).1);
+}
+
+#[test]
+fn robot_ring_modulation_adds_mechanical_sidebands() {
+    let input = sine(200.0, 0.3, RATE as usize * SECONDS);
+    let (_, dry) = render(Settings::default(), &input, 256);
+    let (_, robot) = render(Settings { robot: 1.0, ..Settings::default() }, &input, 256);
+    let start = RATE as usize;
+    let sideband = 260.0; // carrier + the 60 Hz mechanical modulator
+    assert!(goertzel_energy(&robot[start..], sideband) > goertzel_energy(&dry[start..], sideband) * 20.0);
+}
+
+#[test]
+fn pitch_override_wins_over_robot_monotone() {
+    let input = saw(200.0, 0.4, RATE as usize * SECONDS);
+    let mut chain = VoiceChain::new(RATE);
+    chain.set(&Settings { robot: 1.0, ..Settings::default() });
+    chain.override_pitch_ratio(Some(1.5));
+    let mut output = vec![0.0; input.len()];
+    for (source, destination) in input.chunks(256).zip(output.chunks_mut(256)) {
+        chain.process(source, destination);
+    }
+    assert!((measured_pitch(steady(&chain, &output)) - 300.0).abs() / 300.0 < 0.02);
+}
+
+#[test]
 fn presets_are_documented_recipes() {
     assert_eq!(Preset::Clean.settings(), Settings::default());
+    assert_eq!(Preset::Clean.settings().robot, 0.0);
     assert_eq!(Preset::Clean.label(), "Clean");
     assert_eq!(Preset::Chipmunk.label(), "Chipmunk");
     assert_eq!(Preset::Vader.label(), "Darth Vader");
@@ -181,10 +260,12 @@ fn presets_are_documented_recipes() {
     let chipmunk = Preset::Chipmunk.settings();
     assert!((7.0..=12.0).contains(&chipmunk.pitch_semitones));
     assert!(chipmunk.formant_semitones > 0.0);
+    assert_eq!(chipmunk.robot, 0.0);
 
     let vader = Preset::Vader.settings();
     assert!((-5.0..=-3.0).contains(&vader.pitch_semitones));
     assert!(vader.formant_semitones < 0.0);
+    assert!(vader.robot > 0.0);
     assert!(vader.drive > 0.0 && vader.helmet > 0.0 && vader.compress > 0.0);
 }
 

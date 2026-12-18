@@ -49,13 +49,13 @@ fn voice_chain_set_reset_and_process_allocate_nothing_after_warmup() {
         chain.set(&Settings::default());
         chain.process(&input, &mut output);
 
-        for preset in Preset::ALL {
+        for settings in Preset::ALL.into_iter().map(Preset::settings).chain(std::iter::once(Settings { robot: 1.0, ..Preset::Vader.settings() })) {
             let allocations = allocations_while(|| {
-                chain.set(&preset.settings());
+                chain.set(&settings);
                 chain.reset();
                 chain.process(&input, &mut output);
             });
-            assert_eq!(allocations, 0, "{preset:?}, block size {block_size}");
+            assert_eq!(allocations, 0, "{settings:?}, block size {block_size}");
         }
     }
 }

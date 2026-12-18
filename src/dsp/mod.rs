@@ -22,6 +22,12 @@ const CONTROL_BLOCK: usize = 32;
 const SMOOTHING_SECONDS: f32 = 0.02;
 /// Input beyond this magnitude is clamped before processing.
 const INPUT_LIMIT: f32 = 4.0;
+/// Voiced-only running pitch average time constant for the monotone control.
+const ROBOT_AVERAGE_SECONDS: f32 = 1.75;
+/// Low mechanical buzz frequency; a 60 Hz modulator creates audible nearby sidebands.
+const ROBOT_RING_HZ: f32 = 60.0;
+/// Full robot control remains a subtle amplitude modulation.
+const ROBOT_RING_MAX_DEPTH: f32 = 0.35;
 
 /// The whole effect chain for one mono stream.
 pub struct VoiceChain {
@@ -34,6 +40,10 @@ pub struct VoiceChain {
     settings: Settings,
     initialized: bool,
     pitch_override: Option<f32>,
+    /// Running voiced average in log Hz; held through unvoiced regions.
+    average_log_pitch: Option<f32>,
+    /// Ring-modulator phase in cycles.
+    robot_phase: f32,
     /// Absolute sample counter, so control updates do not depend on block sizes.
     n: usize,
     // Smoothed controls.
@@ -44,6 +54,7 @@ pub struct VoiceChain {
     high_cut: Smoothed,
     drive: Smoothed,
     helmet_mix: Smoothed,
+    robot_mix: Smoothed,
     compress: Smoothed,
     gain: Smoothed,
     wet: Smoothed,
@@ -65,6 +76,8 @@ impl VoiceChain {
             settings: defaults,
             initialized: false,
             pitch_override: None,
+            average_log_pitch: None,
+            robot_phase: 0.0,
             n: 0,
             shift_mix: smooth(0.0),
             ratio: smooth(1.0),
@@ -73,6 +86,7 @@ impl VoiceChain {
             high_cut: smooth(defaults.high_cut_hz),
             drive: smooth(0.0),
             helmet_mix: smooth(0.0),
+            robot_mix: smooth(0.0),
             compress: smooth(0.0),
             gain: smooth(1.0),
             wet: smooth(1.0),
@@ -95,6 +109,7 @@ impl VoiceChain {
             self.high_cut.snap(t.high_cut);
             self.drive.snap(t.drive);
             self.helmet_mix.snap(t.helmet);
+            self.robot_mix.snap(t.robot);
             self.compress.snap(t.compress);
             self.gain.snap(t.gain);
             self.wet.snap(t.wet);
@@ -108,6 +123,8 @@ impl VoiceChain {
         self.reset_effects();
         self.initialized = false;
         self.pitch_override = None;
+        self.average_log_pitch = None;
+        self.robot_phase = 0.0;
         self.n = 0;
     }
 
@@ -149,6 +166,12 @@ impl VoiceChain {
         v = self.low_pass.run(v);
         v = saturate(v, self.drive.value());
         v = self.helmet.run(v, self.helmet_mix.value());
+        let robot_depth = ROBOT_RING_MAX_DEPTH * self.robot_mix.value();
+        if robot_depth > 0.0 {
+            let carrier = (std::f32::consts::TAU * self.robot_phase).sin();
+            v *= (1.0 - robot_depth) + robot_depth * carrier;
+            self.robot_phase = (self.robot_phase + ROBOT_RING_HZ / self.rate).fract();
+        }
         v = self.compressor.run(v, self.compress.value());
         v *= self.gain.value();
 
@@ -167,9 +190,25 @@ impl VoiceChain {
         self.compressor.reset();
     }
 
-    fn targets(&self) -> Targets {
+    fn targets(&mut self) -> Targets {
         let s = &self.settings;
-        let ratio = self.pitch_override.unwrap_or_else(|| semitones(s.pitch_semitones));
+        let robot = s.robot.clamp(0.0, 1.0);
+        if let Some(pitch) = self.shifter.detected_hz().filter(|pitch| pitch.is_finite() && *pitch > 0.0) {
+            let log_pitch = pitch.ln();
+            let alpha = 1.0 - (-(CONTROL_BLOCK as f32) / (self.rate * ROBOT_AVERAGE_SECONDS)).exp();
+            self.average_log_pitch = Some(match self.average_log_pitch {
+                Some(average) => average + alpha * (log_pitch - average),
+                None => log_pitch,
+            });
+        }
+        let base_ratio = semitones(s.pitch_semitones);
+        let ratio = match (self.pitch_override, self.average_log_pitch, self.shifter.detected_hz()) {
+            (Some(override_ratio), _, _) => override_ratio,
+            (None, Some(average), Some(pitch)) if robot > 0.0 && pitch.is_finite() && pitch > 0.0 => {
+                base_ratio * (robot * (average - pitch.ln())).exp()
+            }
+            _ => base_ratio,
+        };
         let formant = semitones(s.formant_semitones);
         let shifting = (ratio - 1.0).abs() > 1e-3 || (formant - 1.0).abs() > 1e-3;
         Targets {
@@ -180,6 +219,7 @@ impl VoiceChain {
             high_cut: s.high_cut_hz.clamp(2000.0, 20000.0),
             drive: s.drive.clamp(0.0, 1.0),
             helmet: s.helmet.clamp(0.0, 1.0),
+            robot,
             compress: s.compress.clamp(0.0, 1.0),
             gain: db_to_gain(s.gain_db.clamp(-24.0, 24.0)),
             wet: if s.bypass { 0.0 } else { 1.0 },
@@ -199,6 +239,7 @@ impl VoiceChain {
         self.low_pass.set_lowpass(self.rate, high_cut.min(self.rate * 0.45), std::f32::consts::FRAC_1_SQRT_2);
         self.drive.next(t.drive);
         self.helmet_mix.next(t.helmet);
+        self.robot_mix.next(t.robot);
         self.compress.next(t.compress);
         self.gain.next(t.gain);
         self.wet.next(t.wet);
@@ -213,6 +254,7 @@ struct Targets {
     high_cut: f32,
     drive: f32,
     helmet: f32,
+    robot: f32,
     compress: f32,
     gain: f32,
     wet: f32,

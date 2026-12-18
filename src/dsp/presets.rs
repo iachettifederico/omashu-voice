@@ -12,7 +12,7 @@ impl Preset {
         match self {
             Self::Clean => Settings::default(),
             Self::Chipmunk => Settings { pitch_semitones: 9.0, formant_semitones: 7.0, low_cut_hz: 150.0, ..Settings::default() },
-            Self::Vader => Settings { pitch_semitones: -4.0, formant_semitones: -4.0, drive: 0.3, helmet: 0.5, low_cut_hz: 70.0, high_cut_hz: 5_000.0, compress: 0.6, ..Settings::default() },
+            Self::Vader => Settings { pitch_semitones: -5.0, formant_semitones: -6.0, drive: 0.4, helmet: 0.7, robot: 0.6, low_cut_hz: 60.0, high_cut_hz: 4_500.0, compress: 0.7, ..Settings::default() },
         }
     }
 }
