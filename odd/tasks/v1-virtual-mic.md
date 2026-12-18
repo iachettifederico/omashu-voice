@@ -20,6 +20,7 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 - S5: Hear the output: "I'd like to be able how the output sounds like. I'm not sure about the UX for that". Chosen UX ("Sound check (recommended)"): "Hold a Record button and say a phrase (up to ~10 s). On release it plays back through the current voice. Clicking another preset replays the same clip with that voice, so you can compare voices on identical audio. Plus a Replay button. Live Monitor stays as is."
   - S5.1: "I should be able to record as much as I want. RN the recording is too small". Design: no 10 s limit; the recording grows off the real-time thread, with a 30-minute memory safety cap.
 - S6: Darth Vader is "not sounding as well as I'd like it to": "Not deep enough" and "it needs to sound a bit more robotic, right now I think it just changes pitch". Design: a new `robot` control (0..1) that flattens intonation toward the speaker's own running average pitch (monotone, through the shifter's per-block ratio) plus a subtle ring modulation; Vader goes deeper (pitch -5 st, formants lower) with stronger helmet and drive so it is clearly more than a pitch change.
+- S7: "and we need to be able to save settings". Chosen ("Both (recommended)"): "The app remembers everything between runs (voice, sliders, input device). You can also save the current sliders as your own named voice (e.g. "My Vader") that appears next to the built-in presets, and rename or delete it. Stored in ~/.config/omashu-voice/." Design: plain `key=value` file at `$XDG_CONFIG_HOME/omashu-voice/settings.conf` (no new dependencies), validated and clamped on load, written atomically (temp file + rename), saved shortly after a change and on exit; explicit `--preset`/`--input` flags override the restored state for that run; built-in presets stay read-only.
 
 ## Tasks
 
@@ -32,6 +33,7 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 - T7 [S5, S2.7] Sound check: RT-owned clip recorder/player with a second processor, preview output, GUI hold-to-record, replay, preset-click replay. Route: worker. Commit: 4402c04
 - T8 [S5.1, S2.7] Unbounded sound check recording: RT <-> non-RT rings, clip stored by a feeder thread, 30 min cap, GUI shows elapsed time. Route: worker. Commit: 199fd54
 - T9 [S6, S2.7] Robot control (monotone + ring mod), deeper and more robotic Vader, GUI slider. Route: worker. Commit: -
+- T10 [S7] Settings persistence and named custom voices (save as, rename, delete). Route: worker after T9 (shares src/app.rs, src/params.rs). Commit: -
 
 ## Log
 
@@ -50,3 +52,4 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 - L13 (verify, T8): fail on S5/S5.1: a feeder invocation draining while recording restarts drops the new samples or tags the old clip with the new play generation (reproduced: 0 vs 1 samples; stale 0.5 vs 0.25). Advisory: completion CAS not generation-bound. Pre-existing since T7: live Monitor silent (preview output overwrote the live buffer). S2.7 pass (scratch allocation-counting test). Fix delegated.
 - L14 (user): "that's better. Darth Vader is not sounding as well as I'd like it to". Asked what is off; answer: selected "Not deep enough" and wrote "it needs to sound a bit more robotic, right now I think it just changes pitch".
 - L15 (evidence): race and monitor fixes: 35 tests green, the restart regressions pass 5 stress runs, clippy clean (199fd54).
+- L16 (user): "and we need to be able to save settings". Options offered: Both (recommended), Remember last state only, Named voices only. User chose "Both (recommended)".
