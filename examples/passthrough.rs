@@ -29,7 +29,7 @@ fn main() {
         },
         Arc::new(Params::new(Settings::default())),
         Arc::new(Meters::default()),
-        Box::new(Passthrough),
+        Box::new(|| Box::new(Passthrough)),
         Box::new(Passthrough),
         || {},
     );

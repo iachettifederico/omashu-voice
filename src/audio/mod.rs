@@ -117,11 +117,84 @@ impl MovedStreams {
 
     fn remove(&mut self, stream_id: u32) { self.targets.remove(&stream_id); }
 
+    fn restore_target(&mut self, target: &str) -> Vec<MetadataOperation> {
+        let streams = self.targets.iter().filter_map(|(&stream_id, routed_target)| {
+            (routed_target == target).then_some(stream_id)
+        }).collect::<Vec<_>>();
+        streams.into_iter().filter_map(|stream_id| self.targets.remove(&stream_id).map(|_| {
+            MetadataOperation::ClearTarget { stream_id }
+        })).collect()
+    }
+
     fn restore_all(&mut self) -> Vec<MetadataOperation> {
         std::mem::take(&mut self.targets).into_keys()
             .map(|stream_id| MetadataOperation::ClearTarget { stream_id })
             .collect()
     }
+}
+
+struct VoiceEntry {
+    node_name: String,
+    params: Arc<Params>,
+}
+
+/// GUI-side bookkeeping for lazily-created per-app voice sources.
+#[derive(Default)]
+struct VoiceBook {
+    entries: BTreeMap<String, VoiceEntry>,
+}
+
+impl VoiceBook {
+    fn ensure(&mut self, key: &str) -> String {
+        if let Some(entry) = self.entries.get(key) { return entry.node_name.clone(); }
+        let base = voice_slug(key);
+        let mut slug = base.clone();
+        let mut suffix = 2;
+        while self.entries.values().any(|entry| entry.node_name == format!("omashu-voice-{slug}")) {
+            slug = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        let node_name = format!("omashu-voice-{slug}");
+        self.entries.insert(key.to_owned(), VoiceEntry { node_name: node_name.clone(), params: Arc::new(Params::new(Settings::default())) });
+        node_name
+    }
+
+    fn params(&self, key: &str) -> Option<Arc<Params>> { self.entries.get(key).map(|entry| Arc::clone(&entry.params)) }
+
+    fn remove(&mut self, key: &str) -> Option<String> { self.entries.remove(key).map(|entry| entry.node_name) }
+
+    fn sources(&self) -> Vec<(String, String)> {
+        self.entries.iter().map(|(key, entry)| (key.clone(), entry.node_name.clone())).collect()
+    }
+
+    fn contains_source(&self, source: &str) -> bool {
+        self.entries.values().any(|entry| entry.node_name == source)
+    }
+}
+
+fn voice_slug(key: &str) -> String {
+    let mut slug = String::new();
+    let mut previous_separator = true;
+    for character in key.chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character.to_ascii_lowercase());
+            previous_separator = false;
+        } else if !previous_separator {
+            slug.push('-');
+            previous_separator = true;
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() { "voice".into() } else { slug.to_owned() }
+}
+
+/// Whether a metadata target belongs to an Omashu Voice virtual source.
+fn is_omashu_source_name(name: &str) -> bool {
+    name == "omashu-voice" || name.starts_with("omashu-voice-")
+}
+
+fn is_omashu_target_metadata(key: Option<&str>, value: Option<&str>) -> bool {
+    key == Some("target.object") && value.is_some_and(|value| is_omashu_source_name(value.trim_matches('"')))
 }
 
 pub struct Config {
@@ -138,6 +211,8 @@ pub struct Config {
 enum Command {
     SelectInput(Option<String>),
     RouteApp(u32, Option<String>),
+    EnsureVoice { key: String, node_name: String, description: String, params: Arc<Params> },
+    RemoveVoice { key: String, node_name: String },
     SetMonitor(bool),
     EnsureMonitor,
     Quit,
@@ -149,6 +224,8 @@ pub struct Engine {
     status: Arc<Mutex<Status>>,
     sources: Arc<Mutex<BTreeMap<u32, SourceInfo>>>,
     apps: Arc<Mutex<BTreeMap<u32, AppStream>>>,
+    main_source: String,
+    voices: Arc<Mutex<VoiceBook>>,
     preview: PreviewControl,
     preview_feeder: Option<PreviewFeeder>,
     live_monitor: Arc<AtomicBool>,
@@ -162,7 +239,7 @@ impl Engine {
         config: Config,
         params: Arc<Params>,
         meters: Arc<Meters>,
-        processor: Box<dyn Processor>,
+        processor_factory: Box<dyn Fn() -> Box<dyn Processor> + Send>,
         preview_processor: Box<dyn Processor>,
         on_update: impl Fn() + Send + 'static,
     ) -> Self {
@@ -173,6 +250,9 @@ impl Engine {
         let status = Arc::new(Mutex::new(Status::Starting));
         let sources = Arc::new(Mutex::new(BTreeMap::new()));
         let apps = Arc::new(Mutex::new(BTreeMap::new()));
+        let voices = Arc::new(Mutex::new(VoiceBook::default()));
+        let main_source = config.node_name.clone();
+        let thread_voices = Arc::clone(&voices);
         let thread_status = Arc::clone(&status);
         let thread_sources = Arc::clone(&sources);
         let thread_apps = Arc::clone(&apps);
@@ -183,7 +263,7 @@ impl Engine {
                 config,
                 params,
                 meters,
-                processor,
+                processor_factory,
                 preview_processor,
                 thread_preview,
                 thread_live_monitor,
@@ -191,10 +271,11 @@ impl Engine {
                 thread_status,
                 thread_sources,
                 thread_apps,
+                thread_voices,
                 Box::new(on_update),
             );
         });
-        Self { commands, status, sources, apps, preview, preview_feeder: Some(preview_feeder), live_monitor, thread: Some(thread) }
+        Self { commands, status, sources, apps, main_source, voices, preview, preview_feeder: Some(preview_feeder), live_monitor, thread: Some(thread) }
     }
 
     pub fn status(&self) -> Status {
@@ -211,9 +292,39 @@ impl Engine {
         self.apps.lock().expect("engine apps mutex poisoned").values().cloned().collect()
     }
 
-    /// Routes a capture stream to a source `node.name`; `None` restores its default routing.
+    /// Routes a capture stream to one of this engine's sources; `None` restores default routing.
     pub fn route_app(&self, stream_id: u32, target: Option<String>) {
-        let _ = self.commands.send(Command::RouteApp(stream_id, target));
+        let allowed = target.as_deref().is_none_or(|target| target == self.main_source || self.voices.lock().expect("voice mutex poisoned").contains_source(target));
+        if allowed { let _ = self.commands.send(Command::RouteApp(stream_id, target)); }
+    }
+
+    /// Creates a voice source on demand, or updates its lock-free RT settings.
+    pub fn ensure_voice(&self, key: &str, display_name: &str, settings: Settings) -> String {
+        let mut voices = self.voices.lock().expect("voice mutex poisoned");
+        let existing = voices.params(key);
+        let node_name = voices.ensure(key);
+        let params = voices.params(key).expect("voice was just inserted");
+        params.store(&settings);
+        if existing.is_none() {
+            let _ = self.commands.send(Command::EnsureVoice { key: key.into(), node_name: node_name.clone(), description: format!("Omashu Voice – {display_name}"), params });
+        }
+        node_name
+    }
+
+    /// Updates an existing voice without synchronizing with its real-time callback.
+    pub fn update_voice(&self, key: &str, settings: Settings) {
+        if let Some(params) = self.voices.lock().expect("voice mutex poisoned").params(key) { params.store(&settings); }
+    }
+
+    /// Restores apps routed to this voice before removing its PipeWire streams.
+    pub fn remove_voice(&self, key: &str) {
+        if let Some(node_name) = self.voices.lock().expect("voice mutex poisoned").remove(key) {
+            let _ = self.commands.send(Command::RemoveVoice { key: key.into(), node_name });
+        }
+    }
+
+    pub fn voice_sources(&self) -> Vec<(String, String)> {
+        self.voices.lock().expect("voice mutex poisoned").sources()
     }
 
     /// Switches the captured source; `None` follows the default source.
@@ -264,10 +375,11 @@ struct CaptureData {
     params: Arc<Params>,
     meters: Arc<Meters>,
     processor: Box<dyn Processor>,
-    preview: ClipPlayer,
-    live_monitor: Arc<AtomicBool>,
+    // Extra voices have no sound-check or monitor path, keeping their RT callback minimal.
+    preview: Option<ClipPlayer>,
+    live_monitor: Option<Arc<AtomicBool>>,
     virtual_ring: Arc<SpscRing>,
-    monitor_ring: Arc<SpscRing>,
+    monitor_ring: Option<Arc<SpscRing>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -275,7 +387,7 @@ fn run_engine(
     config: Config,
     params: Arc<Params>,
     meters: Arc<Meters>,
-    processor: Box<dyn Processor>,
+    processor_factory: Box<dyn Fn() -> Box<dyn Processor> + Send>,
     preview_processor: Box<dyn Processor>,
     preview_control: PreviewControl,
     live_monitor: Arc<AtomicBool>,
@@ -283,6 +395,7 @@ fn run_engine(
     status: Arc<Mutex<Status>>,
     sources: Arc<Mutex<BTreeMap<u32, SourceInfo>>>,
     apps: Arc<Mutex<BTreeMap<u32, AppStream>>>,
+    voices: Arc<Mutex<VoiceBook>>,
     on_update: Box<dyn Fn() + Send>,
 ) {
     pw::init();
@@ -301,10 +414,12 @@ fn run_engine(
         )?;
         let capture = Rc::new(RefCell::new(Some(create_capture(
             &core, config.input.clone(), &group, Arc::clone(&params), Arc::clone(&meters),
-            processor, ClipPlayer::new(preview_processor, preview_control),
-            live_monitor, Arc::clone(&virtual_ring), Arc::clone(&monitor_ring),
+            processor_factory(), Some(ClipPlayer::new(preview_processor, preview_control)),
+            Some(live_monitor), Arc::clone(&virtual_ring), Some(Arc::clone(&monitor_ring)),
         )?)));
         let monitor: Rc<RefCell<Option<OutputStream>>> = Rc::new(RefCell::new(None));
+        let voice_streams: Rc<RefCell<BTreeMap<String, (CaptureStream, OutputStream)>>> = Rc::new(RefCell::new(BTreeMap::new()));
+        let selected_input = Rc::new(RefCell::new(config.input.clone()));
 
         let metadata: DefaultMetadata = Rc::new(RefCell::new(None));
         let moved_streams = Rc::new(RefCell::new(MovedStreams::default()));
@@ -321,12 +436,31 @@ fn run_engine(
         let registry = core.get_registry_rc()?;
         let registry_for_metadata = registry.clone();
         let metadata_for_registry = Rc::clone(&metadata);
+        let metadata_moved = Rc::clone(&moved_streams);
+        let metadata_listeners: Rc<RefCell<Vec<pw::metadata::MetadataListener>>> = Rc::new(RefCell::new(Vec::new()));
+        let metadata_listeners_for_registry = Rc::clone(&metadata_listeners);
         let _registry_listener = registry.add_listener_local()
             .global(move |object| {
                 let Some(props) = object.props else { return; };
                 if object.type_ == pw::types::ObjectType::Metadata && props.get("metadata.name") == Some("default") {
                     match registry_for_metadata.bind::<pw::metadata::Metadata, _>(object) {
-                        Ok(bound) => *metadata_for_registry.borrow_mut() = Some((object.id, Rc::new(bound))),
+                        Ok(bound) => {
+                            let bound = Rc::new(bound);
+                            let cleanup_metadata = Rc::clone(&bound);
+                            let cleanup_moved = Rc::clone(&metadata_moved);
+                            let listener = bound.add_listener_local().property(move |subject, key, _type_, value| {
+                                // Existing crash leftovers have no entry in MovedStreams. A route
+                                // we just issued does, so metadata echoes cannot undo live routing.
+                                let live_omashu_route = cleanup_moved.borrow().targets.get(&subject)
+                                    .is_some_and(|target| value.is_some_and(|value| target == value.trim_matches('"')));
+                                if is_omashu_target_metadata(key, value) && !live_omashu_route {
+                                    cleanup_metadata.set_property(subject, "target.object", None, None);
+                                }
+                                0
+                            }).register();
+                            metadata_listeners_for_registry.borrow_mut().push(listener);
+                            *metadata_for_registry.borrow_mut() = Some((object.id, bound));
+                        },
                         Err(error) => eprintln!("failed to bind PipeWire default metadata: {error}"),
                     }
                     return;
@@ -375,6 +509,10 @@ fn run_engine(
         let command_monitor = Arc::clone(&monitor_ring);
         let command_monitor_state = Rc::clone(&monitor);
         let command_capture = Rc::clone(&capture);
+        let command_voices = Rc::clone(&voice_streams);
+        let command_meters = Arc::clone(&meters);
+        let command_input = Rc::clone(&selected_input);
+        let command_factory = processor_factory;
         let command_quit_after_sync = Rc::clone(&quit_after_sync);
         let _commands = receiver.attach(mainloop.loop_(), move |command| match command {
             Command::Quit => {
@@ -394,6 +532,24 @@ fn run_engine(
                     apply_metadata_operation(&metadata, operation);
                 }
             },
+            Command::EnsureVoice { key, node_name, description, params } => {
+                let voice_group = format!("{node_name}-group-{}", std::process::id());
+                let ring = Arc::new(SpscRing::new(RING_CAPACITY));
+                let output = create_output(&command_core, "omashu-voice-source", &node_name, &description, &voice_group, Arc::clone(&ring), true);
+                let capture = create_capture(&command_core, command_input.borrow().clone(), &voice_group, params, Arc::clone(&command_meters), command_factory(), None, None, ring, None);
+                match (capture, output) {
+                    (Ok(capture), Ok(output)) => { command_voices.borrow_mut().insert(key, (capture, output)); }
+                    (Err(error), _) | (_, Err(error)) => eprintln!("failed to create per-app voice {node_name}: {error}"),
+                }
+            }
+            Command::RemoveVoice { key, node_name } => {
+                if let Some(metadata) = command_metadata.borrow().as_ref().map(|(_, metadata)| Rc::clone(metadata)) {
+                    for operation in command_moved_streams.borrow_mut().restore_target(&node_name) {
+                        apply_metadata_operation(&metadata, operation);
+                    }
+                }
+                command_voices.borrow_mut().remove(&key);
+            }
             Command::SetMonitor(enabled) => {
                 let mut monitor = command_monitor_state.borrow_mut();
                 if enabled && monitor.is_none() {
@@ -407,17 +563,23 @@ fn run_engine(
                 }
             }
             Command::SelectInput(input) => {
-                // The capture stream and listener (including its processor) stay alive. This runs
-                // on PipeWire's main-loop thread, never in the RT process callback.
+                // Stream reconnection and all per-voice construction happen on PipeWire's
+                // main-loop thread, never in an RT process callback.
+                *command_input.borrow_mut() = input.clone();
                 if let Some((stream, _)) = command_capture.borrow().as_ref()
-                    && let Err(error) = reconnect_capture(stream, input) {
+                    && let Err(error) = reconnect_capture(stream, input.clone()) {
                     eprintln!("failed to switch PipeWire capture input: {error}");
+                }
+                for ((stream, _), _) in command_voices.borrow().values() {
+                    if let Err(error) = reconnect_capture(stream, input.clone()) {
+                        eprintln!("failed to switch per-app PipeWire capture input: {error}");
+                    }
                 }
             }
         });
 
         // Keep streams and listeners alive for the complete loop lifetime.
-        let _keep_alive = (virtual_stream, virtual_listener, capture, monitor);
+        let _keep_alive = (virtual_stream, virtual_listener, capture, monitor, voice_streams, metadata_listeners, voices);
         *status.lock().expect("engine status mutex poisoned") = Status::Running;
         update();
         mainloop.run();
@@ -437,10 +599,10 @@ fn create_capture(
     params: Arc<Params>,
     meters: Arc<Meters>,
     processor: Box<dyn Processor>,
-    preview: ClipPlayer,
-    live_monitor: Arc<AtomicBool>,
+    preview: Option<ClipPlayer>,
+    live_monitor: Option<Arc<AtomicBool>>,
     virtual_ring: Arc<SpscRing>,
-    monitor_ring: Arc<SpscRing>,
+    monitor_ring: Option<Arc<SpscRing>>,
 ) -> Result<CaptureStream, pw::Error> {
     let mut props = properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
@@ -469,18 +631,16 @@ fn create_capture(
         data.meters.output_peak.store(processed[..count].iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs())));
         data.meters.pitch_hz.store(data.processor.pitch_hz().unwrap_or(0.0));
         data.virtual_ring.push_slice(&processed[..count]);
-        let was_playing = data.preview.is_playing();
-        let mut preview_output = [0.0_f32; MAX_QUANTUM];
-        data.preview.process(&settings, input, &mut preview_output[..count]);
-        let (_, monitor_audio) = monitor_route(
-            was_playing,
-            data.preview.is_playing(),
-            data.live_monitor.load(Ordering::Acquire),
-        );
-        match monitor_audio {
-            Some(MonitorAudio::Live) => data.monitor_ring.push_slice(&processed[..count]),
-            Some(MonitorAudio::Preview) => data.monitor_ring.push_slice(&preview_output[..count]),
-            None => {},
+        if let (Some(preview), Some(live_monitor), Some(monitor_ring)) = (&mut data.preview, &data.live_monitor, &data.monitor_ring) {
+            let was_playing = preview.is_playing();
+            let mut preview_output = [0.0_f32; MAX_QUANTUM];
+            preview.process(&settings, input, &mut preview_output[..count]);
+            let (_, monitor_audio) = monitor_route(was_playing, preview.is_playing(), live_monitor.load(Ordering::Acquire));
+            match monitor_audio {
+                Some(MonitorAudio::Live) => monitor_ring.push_slice(&processed[..count]),
+                Some(MonitorAudio::Preview) => monitor_ring.push_slice(&preview_output[..count]),
+                None => {},
+            }
         }
     }).register()?;
     let mut format = audio_format();
@@ -627,7 +787,7 @@ fn source_from_properties(class: Option<&str>, name: Option<&str>, description: 
         _ => return None,
     }
     let name = name?;
-    (name != own_name).then(|| SourceInfo { name: name.to_owned(), description: description.unwrap_or(name).to_owned() })
+    (name != own_name && !is_omashu_source_name(name)).then(|| SourceInfo { name: name.to_owned(), description: description.unwrap_or(name).to_owned() })
 }
 
 fn app_from_properties(
@@ -687,6 +847,7 @@ mod tests {
     #[test]
     fn source_filter_excludes_our_virtual_source() {
         assert_eq!(source_from_properties(Some("Audio/Source/Virtual"), Some("omashu-voice"), Some("Omashu Voice"), "omashu-voice"), None);
+        assert_eq!(source_from_properties(Some("Audio/Source/Virtual"), Some("omashu-voice-vader"), Some("Omashu Voice – Vader"), "omashu-voice"), None);
         assert_eq!(source_from_properties(Some("Audio/Source"), Some("Yeti Nano"), None, "omashu-voice"), Some(SourceInfo { name: "Yeti Nano".into(), description: "Yeti Nano".into() }));
         assert_eq!(source_from_properties(Some("Audio/Sink"), Some("sink"), None, "omashu-voice"), None);
     }
@@ -722,5 +883,36 @@ mod tests {
         assert_eq!(monitor_route(false, false, true), (true, Some(MonitorAudio::Live)));
         assert_eq!(monitor_route(true, true, true), (true, Some(MonitorAudio::Preview)));
         assert_eq!(monitor_route(true, false, false), (true, Some(MonitorAudio::Preview)));
+    }
+
+    #[test]
+    fn voice_slugs_are_ascii_unique_and_stable() {
+        let mut voices = VoiceBook::default();
+        assert_eq!(voices.ensure("My Voice"), "omashu-voice-my-voice");
+        assert_eq!(voices.ensure("Mý Voice"), "omashu-voice-m-voice");
+        assert_eq!(voices.ensure("my voice"), "omashu-voice-my-voice-2");
+        assert_eq!(voices.ensure("My Voice"), "omashu-voice-my-voice");
+        assert_eq!(voices.ensure("世界"), "omashu-voice-voice");
+    }
+
+    #[test]
+    fn only_omashu_source_metadata_is_cleaned() {
+        assert!(is_omashu_source_name("omashu-voice"));
+        assert!(is_omashu_source_name("omashu-voice-vader"));
+        assert!(!is_omashu_source_name("omashu-voiceful"));
+        assert!(!is_omashu_source_name("another-source"));
+    }
+
+    #[test]
+    fn removing_a_voice_restores_its_routed_apps_before_forgetting_it() {
+        let mut voices = VoiceBook::default();
+        let source = voices.ensure("Vader");
+        let mut moved = MovedStreams::default();
+        moved.route(7, Some(source.clone()));
+        moved.route(8, Some("external-source".into()));
+        assert_eq!(moved.restore_target(&source), vec![MetadataOperation::ClearTarget { stream_id: 7 }]);
+        assert_eq!(voices.remove("Vader"), Some(source));
+        assert!(voices.sources().is_empty());
+        assert_eq!(moved.restore_all(), vec![MetadataOperation::ClearTarget { stream_id: 8 }]);
     }
 }

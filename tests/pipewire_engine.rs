@@ -57,7 +57,7 @@ fn publishes_records_switches_and_removes_virtual_microphone() {
     let engine = Engine::start(
         Config { node_name: node_name.clone(), description: "Omashu Voice test".into(), input: None, sample_rate: 48_000 },
         Arc::new(Params::new(Settings::default())), Arc::new(Meters::default()),
-        Box::new(Passthrough), Box::new(Passthrough), || {},
+        Box::new(|| Box::new(Passthrough)), Box::new(Passthrough), || {},
     );
     wait_until(Duration::from_secs(3), || engine.status() != Status::Starting);
     assert_eq!(engine.status(), Status::Running);
@@ -104,7 +104,7 @@ fn routes_and_restores_only_its_own_pw_record_probe() {
     let engine = Engine::start(
         Config { node_name: test_node.clone(), description: "Omashu Voice routing test".into(), input: None, sample_rate: 48_000 },
         Arc::new(Params::new(Settings::default())), Arc::new(Meters::default()),
-        Box::new(Passthrough), Box::new(Passthrough), || {},
+        Box::new(|| Box::new(Passthrough)), Box::new(Passthrough), || {},
     );
     wait_until(Duration::from_secs(3), || engine.status() == Status::Running);
     let probe = Probe(Command::new("pw-record")
@@ -126,4 +126,90 @@ fn routes_and_restores_only_its_own_pw_record_probe() {
     wait_until(Duration::from_secs(3), || !links_for(&probe_node).is_empty() && !nodes_are_linked(&probe_node, &test_node));
     drop(probe);
     fs::remove_file(recording).expect("remove recording scratch file");
+}
+
+#[test]
+#[ignore = "requires the running user PipeWire server and a capture device"]
+fn clears_crashed_omashu_target_metadata_for_our_probe() {
+    let suffix = format!("{}", std::process::id());
+    let node_name = format!("omashu-voice-cleanup-test-{suffix}");
+    let probe_node = format!("omashu-voice-cleanup-probe-{suffix}");
+    let stale_source = format!("omashu-voice-stale-{suffix}");
+    let recording = std::env::temp_dir().join(format!("{probe_node}.wav"));
+    let probe = Probe(Command::new("pw-record")
+        .args(["--properties", &format!("node.name={probe_node}")])
+        .arg(&recording).spawn().expect("pw-record must be installed"));
+    let helper = Engine::start(
+        Config { node_name: node_name.clone(), description: "Omashu Voice cleanup test".into(), input: None, sample_rate: 48_000 },
+        Arc::new(Params::new(Settings::default())), Arc::new(Meters::default()),
+        Box::new(|| Box::new(Passthrough)), Box::new(Passthrough), || {},
+    );
+    wait_until(Duration::from_secs(3), || helper.status() == Status::Running);
+    wait_until(Duration::from_secs(3), || helper.apps().iter().any(|app| app.node_name == probe_node));
+    let id = helper.apps().into_iter().find(|app| app.node_name == probe_node).expect("probe must be tracked").id;
+    drop(helper);
+    let status = Command::new("pw-metadata").args(["-n", "default", &id.to_string(), "target.object", &stale_source])
+        .status().expect("pw-metadata must be installed");
+    assert!(status.success(), "pw-metadata must accept the probe metadata entry");
+    let engine = Engine::start(
+        Config { node_name, description: "Omashu Voice cleanup test".into(), input: None, sample_rate: 48_000 },
+        Arc::new(Params::new(Settings::default())), Arc::new(Meters::default()),
+        Box::new(|| Box::new(Passthrough)), Box::new(Passthrough), || {},
+    );
+    wait_until(Duration::from_secs(3), || engine.status() == Status::Running);
+    wait_until(Duration::from_secs(3), || {
+        let metadata = Command::new("pw-metadata").args(["-n", "default", &id.to_string()]).output().expect("pw-metadata must be installed");
+        !String::from_utf8_lossy(&metadata.stdout).contains(&stale_source)
+    });
+    drop(engine);
+    drop(probe);
+    let _ = fs::remove_file(recording);
+}
+
+#[test]
+#[ignore = "requires the running user PipeWire server and a capture device"]
+fn per_app_voices_publish_route_and_are_removed() {
+    let suffix = format!("{}", std::process::id());
+    let main_node = format!("omashu-voice-test-{suffix}");
+    let key_a = format!("Voice A {suffix}");
+    let key_b = format!("Voice B {suffix}");
+    let source_a = format!("omashu-voice-voice-a-{suffix}");
+    let source_b = format!("omashu-voice-voice-b-{suffix}");
+    let probe_node = format!("omashu-voice-probe-{suffix}");
+    let recording = std::env::temp_dir().join(format!("{probe_node}.wav"));
+    let engine = Engine::start(
+        Config { node_name: main_node, description: "Omashu Voice test".into(), input: None, sample_rate: 48_000 },
+        Arc::new(Params::new(Settings::default())), Arc::new(Meters::default()),
+        Box::new(|| Box::new(Passthrough)), Box::new(Passthrough), || {},
+    );
+    wait_until(Duration::from_secs(3), || engine.status() == Status::Running);
+    assert_eq!(engine.ensure_voice(&key_a, "Voice A", Settings::default()), source_a);
+    assert_eq!(engine.ensure_voice(&key_b, "Voice B", Settings::default()), source_b);
+    wait_until(Duration::from_secs(3), || dump_contains(&source_a) && dump_contains(&source_b));
+    assert!(dump_contains("Omashu Voice – Voice A"));
+    assert!(dump_contains("Omashu Voice – Voice B"));
+
+    let probe = Probe(Command::new("pw-record")
+        .args(["--properties", &format!("node.name={probe_node}")])
+        .arg(&recording).spawn().expect("pw-record must be installed"));
+    wait_until(Duration::from_secs(3), || engine.apps().iter().any(|app| app.node_name == probe_node));
+    let app = engine.apps().into_iter().find(|app| app.node_name == probe_node).expect("probe must be tracked");
+    engine.route_app(app.id, Some(source_a.clone()));
+    wait_until(Duration::from_secs(3), || nodes_are_linked(&probe_node, &source_a));
+    engine.update_voice(&key_a, Settings { gain_db: 6.0, ..Settings::default() });
+    let source_recording = std::env::temp_dir().join(format!("{source_a}.wav"));
+    let recorder = Command::new("timeout").args(["--signal=INT", "--kill-after=1", "1", "pw-record", "--target", &source_a])
+        .arg(&source_recording).status().expect("timeout and pw-record must be installed");
+    assert_eq!(recorder.code(), Some(124), "timeout should stop pw-record after one second");
+    let wav = fs::read(&source_recording).expect("voice source should write a WAV file");
+    let _ = fs::remove_file(source_recording);
+    assert!(wav.len() > 44 && wav[44..].iter().any(|byte| *byte != 0), "updated voice source must flow audio");
+
+    engine.remove_voice(&key_a);
+    wait_until(Duration::from_secs(3), || !dump_contains(&source_a));
+    wait_until(Duration::from_secs(3), || !links_for(&probe_node).is_empty() && !nodes_are_linked(&probe_node, &source_a));
+    drop(engine);
+    wait_until(Duration::from_secs(3), || !dump_contains(&source_b));
+    drop(probe);
+    let _ = fs::remove_file(recording);
 }
