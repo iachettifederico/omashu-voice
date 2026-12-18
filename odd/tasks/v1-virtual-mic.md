@@ -1,0 +1,35 @@
+# v1 virtual microphone
+
+GUI app that captures a microphone through PipeWire, applies voice effects, and publishes the
+result as a virtual microphone ("Omashu Voice") other apps can select. Rust + egui/eframe,
+themed from the omashu_os palette like omashu-camera. Installable from its Nix flake.
+
+## Specs
+
+- S1: "I can add voice effects to a mic or other device and I can select a new virtual microphone/input with the effects. Similar to what we did with omashu-camera, but for voice".
+- S2: Approved v1 scope ("yes, go ahead!" to this proposal): "the foundation plus the two clearest proofs: the virtual mic, the pitch/formant shifter, and the Chipmunk and Vader presets". Design derived from the proposal:
+  1. Virtual microphone: a PipeWire node `media.class = Audio/Source/Virtual` named "Omashu Voice"; no kernel module.
+  2. Input picker: any PipeWire audio source, default the system default source.
+  3. Pitch detector (YIN) and a pitch + formant shifter (TD-PSOLA) with independent pitch (semitones) and formant controls.
+  4. Basic effects: EQ filters, distortion, metallic "helmet" resonance, compressor, gain.
+  5. Presets as recipes over those blocks: Clean, Chipmunk ("way up (+7 to +12 semitones)", formants "up"), Darth Vader (pitch "down (−3 to −5)", formants "down (big chest)", "distortion, band-pass "helmet" EQ, compression, slight metallic reverb").
+  6. GUI: preset buttons, sliders to tweak, bypass, input/output level meters, optional monitor to headphones.
+  7. Real-time safety: the audio callback does not allocate, lock or do I/O.
+- S3: "I will want to be able to install this app like we did with omashu-camera": flake package with `.desktop` entry, `nixosModules.default` with `programs.omashu-voice.enable`, overlay, README install recipe an agent can follow, CI workflow.
+- S4 (non-goals for v1, planned next): old man, old lady, voice to instrument, autotune ("maybe we could play to turn a voice into an instrument and add some autotune"). The engine must expose per-block pitch ratio so autotune can drive it later.
+
+## Tasks
+
+- T1 [S2, S3] Scaffold: git, Cargo project, flake devShell (pipewire, libclang), DSP interface, theme module from omashu-camera. Route: inline. Commit: -
+- T2 [S2.3-S2.5, S2.7] DSP: YIN, PSOLA shifter, effects, presets, chain, no-allocation test. Route: worker. Commit: -
+- T3 [S2.1, S2.2, S2.6, S2.7] PipeWire engine: capture stream, virtual source, monitor, source listing, meters. Route: worker. Commit: -
+- T4 [S2.6] GUI. Route: inline. Commit: -
+- T5 [S3] Flake package, NixOS module, README install recipe, CI. Route: inline. Commit: -
+- T6 [S1-S3] Verify end to end: virtual source visible, audio flows with effects, nix build and flake check. Route: inline. Commit: -
+
+## Log
+
+- L1 (user, original request): "I want to make a live voice sinthesizer, is that possible? the idea is that I can add voice effects to a mic or other device and I can select a new virtual microphone/input with the effects. Similar to what we did with omashu-camera, but for voice"
+- L2 (user): "one of the effects I'd like is the darth vader voice, anothe the chipmunk voice, an old man, an old lady and maybe we could play to turn a voice into an instrument and add some autotune .... is all of that possible?"
+- L3 (user): "yes, go ahead! Keep in mind that I will want to be able to install this app like we did with omashu-camera (in case it's useful to know before hand)"
+- L4 (evidence): PipeWire 1.6.11 with WirePlumber; default source and sink are the Yeti Nano. No libpipewire dev headers outside Nix; the flake devShell provides them. Decision: own YIN + TD-PSOLA instead of Signalsmith Stretch (lower latency, about 25 ms budget, no C++ dependency).
