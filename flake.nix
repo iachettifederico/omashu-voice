@@ -1,6 +1,13 @@
 {
   description = "omashu-voice: live voice effects published as a PipeWire virtual microphone";
 
+  # Offered to `nix run`/`nix build` users of this flake (Nix asks before trusting it).
+  # NixOS installs configure the cache in nix.settings instead (see the README).
+  nixConfig = {
+    extra-substituters = [ "https://omashu-voice.cachix.org" ];
+    extra-trusted-public-keys = [ "omashu-voice.cachix.org-1:yFdY61JDTJzSkxaZag49ldqx7V9UcHoXXeYb7DmQjoE=" ];
+  };
+
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs = { self, nixpkgs, ... }:

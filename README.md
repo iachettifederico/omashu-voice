@@ -20,11 +20,34 @@ Requirements: Linux with PipeWire (and WirePlumber or another session manager).
 The flake provides the application and a NixOS module. The following recipe is
 self-contained for a NixOS flake configuration.
 
+0. **Binary cache (recommended).** CI pushes every build of `main` to Cachix, so the
+   app downloads in seconds instead of compiling for about 6 minutes. Add the cache to
+   the NixOS configuration, then rebuild once so the setting is active before the
+   app is installed:
+
+   ```nix
+   nix.settings = {
+     substituters = [ "https://omashu-voice.cachix.org" ];
+     trusted-public-keys = [
+       "omashu-voice.cachix.org-1:yFdY61JDTJzSkxaZag49ldqx7V9UcHoXXeYb7DmQjoE="
+     ];
+   };
+   ```
+
+   NixOS merges these lists with the defaults (cache.nixos.org stays enabled). Use
+   `extra-substituters` / `extra-trusted-public-keys` instead if the configuration
+   already sets `substituters` with `lib.mkForce`.
+
 1. Add this input to the `inputs` set in your system flake:
 
    ```nix
    omashu-voice.url = "github:iachettifederico/omashu-voice";
    ```
+
+   Do **not** add `inputs.nixpkgs.follows = "nixpkgs"` to this input. The cache only
+   has builds made with this repository's pinned nixpkgs; following the system nixpkgs
+   changes the build hash, so the app would be compiled locally. (Following works, it
+   is just slower.)
 
 2. Import the module and enable it in the NixOS configuration. For example, if the
    configuration is defined inline in `flake.nix`:
@@ -73,7 +96,8 @@ To uninstall, remove `inputs.omashu-voice.nixosModules.default` and the
 
 ### Checklist for agents installing this
 
-1. Flake input `omashu-voice` added.
+0. Cachix substituter and public key from step 0 configured and active (rebuilt once).
+1. Flake input `omashu-voice` added **without** `inputs.nixpkgs.follows`.
 2. `inputs.omashu-voice.nixosModules.default` imported and
    `programs.omashu-voice.enable = true;` set.
 3. `services.pipewire.enable = true;` is set (it is on most desktop configurations).
