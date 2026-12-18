@@ -19,6 +19,7 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 - S4 (non-goals for v1, planned next): old man, old lady, voice to instrument, autotune ("maybe we could play to turn a voice into an instrument and add some autotune"). The engine must expose per-block pitch ratio so autotune can drive it later.
 - S5: Hear the output: "I'd like to be able how the output sounds like. I'm not sure about the UX for that". Chosen UX ("Sound check (recommended)"): "Hold a Record button and say a phrase (up to ~10 s). On release it plays back through the current voice. Clicking another preset replays the same clip with that voice, so you can compare voices on identical audio. Plus a Replay button. Live Monitor stays as is."
   - S5.1: "I should be able to record as much as I want. RN the recording is too small". Design: no 10 s limit; the recording grows off the real-time thread, with a 30-minute memory safety cap.
+- S6: Darth Vader is "not sounding as well as I'd like it to": "Not deep enough" and "it needs to sound a bit more robotic, right now I think it just changes pitch". Design: a new `robot` control (0..1) that flattens intonation toward the speaker's own running average pitch (monotone, through the shifter's per-block ratio) plus a subtle ring modulation; Vader goes deeper (pitch -5 st, formants lower) with stronger helmet and drive so it is clearly more than a pitch change.
 
 ## Tasks
 
@@ -29,7 +30,8 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 - T5 [S3] Flake package, NixOS module, README install recipe, CI. Route: inline. Commit: 48e602a
 - T6 [S1-S3] Verify end to end: virtual source visible, audio flows with effects, nix build and flake check. Route: inline. Commit: af0a23a
 - T7 [S5, S2.7] Sound check: RT-owned clip recorder/player with a second processor, preview output, GUI hold-to-record, replay, preset-click replay. Route: worker. Commit: 4402c04
-- T8 [S5.1, S2.7] Unbounded sound check recording: RT <-> non-RT rings, clip stored by a feeder thread, 30 min cap, GUI shows elapsed time. Route: worker. Commit: -
+- T8 [S5.1, S2.7] Unbounded sound check recording: RT <-> non-RT rings, clip stored by a feeder thread, 30 min cap, GUI shows elapsed time. Route: worker. Commit: 199fd54
+- T9 [S6, S2.7] Robot control (monotone + ring mod), deeper and more robotic Vader, GUI slider. Route: worker. Commit: -
 
 ## Log
 
@@ -46,3 +48,5 @@ themed from the omashu_os palette like omashu-camera. Installable from its Nix f
 - L11 (user): "we could add a limit if it's somehow harmful to record too much, but it should be at least 30 secs. If not, unbounded is better". Decision: the only cost is RAM (about 11.5 MB per minute of 48 kHz float audio), and recording needs the button held, so the 30-minute cap stays only as a guard against a stuck button; it is far above the 30 s minimum.
 - L12 (user): "weird because it cut off very quickly" / "I holded the button, that's still the way it should work, right?". Evidence: engine probe recorded 6.00 s with 0 drops and played back 6.00 s, so the engine was fine; the GUI button sensed clicks only, and egui turns a press longer than the click time into a drag, ending is_pointer_button_down_on. Fix: the button senses click_and_drag and recording stops only when the primary button is released (hold_transition, tested).
 - L13 (verify, T8): fail on S5/S5.1: a feeder invocation draining while recording restarts drops the new samples or tags the old clip with the new play generation (reproduced: 0 vs 1 samples; stale 0.5 vs 0.25). Advisory: completion CAS not generation-bound. Pre-existing since T7: live Monitor silent (preview output overwrote the live buffer). S2.7 pass (scratch allocation-counting test). Fix delegated.
+- L14 (user): "that's better. Darth Vader is not sounding as well as I'd like it to". Asked what is off; answer: selected "Not deep enough" and wrote "it needs to sound a bit more robotic, right now I think it just changes pitch".
+- L15 (evidence): race and monitor fixes: 35 tests green, the restart regressions pass 5 stress runs, clippy clean (199fd54).
